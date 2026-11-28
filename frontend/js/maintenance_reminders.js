@@ -46,7 +46,7 @@ async function checkWeeklyBackupReminderOnStartup() {
 
     // 他のモーダル（スマホ同期完了モーダル等）が表示中の場合は閉じてから表示する
     for (let waitIdx = 0; waitIdx < 60; waitIdx++) {
-      const anyModalOpen = Array.from(document.querySelectorAll('.modal-overlay')).some((el) => {
+      const anyModalOpen = Array.from(document.querySelectorAll('.modal-backdrop, .modal-overlay')).some((el) => {
         const disp = el.style && el.style.display;
         return disp && disp !== 'none';
       });
@@ -97,10 +97,11 @@ async function checkWeeklyBackupReminderOnStartup() {
       confirmText: '今すぐバックアップを作成 (Enter)',
     });
 
-    // 当日中は再表示しないよう記録
-    localStorage.setItem('pm_backup_reminder_dismissed_date', todayStr);
-
-    if (!confirmed) return;
+    if (!confirmed) {
+      // 「あとで」選択時は当日中のみ再表示を抑止する
+      localStorage.setItem('pm_backup_reminder_dismissed_date', todayStr);
+      return;
+    }
 
     if (typeof setGlobalActivity === 'function') {
       setGlobalActivity('maint', {
@@ -108,33 +109,43 @@ async function checkWeeklyBackupReminderOnStartup() {
         indeterminate: true,
       });
     }
-    let backupResData = null;
+    showToast('データベースのバックアップを作成しています...', 'info', 3500);
+    let backupInfo = null;
     try {
       const bRes = await fetch('/api/database/backup', { method: 'POST' });
-      backupResData = await bRes.json();
+      const backupResData = await bRes.json().catch(() => ({}));
       if (!bRes.ok) {
         throw new Error(backupResData.detail || 'バックアップの作成に失敗しました');
       }
-      showToast(`バックアップを作成しました (${backupResData.filename || ''})`, 'success', 4500);
+      backupInfo = (backupResData && backupResData.result) ? backupResData.result : backupResData;
+      const bName = (backupInfo && backupInfo.filename) || (backupResData && backupResData.filename) || '';
+      const bSize = (backupInfo && backupInfo.size_formatted) || (backupResData && backupResData.size_formatted) || '';
+      // バックアップ成功後に当日中の再表示抑止フラグを記録する
+      localStorage.setItem('pm_backup_reminder_dismissed_date', todayStr);
+      showToast(`バックアップを作成しました: ${bName}${bSize ? ` (${bSize})` : ''}`, 'success', 4500);
+    } catch (backupErr) {
+      console.warn('定期バックアップ作成エラー:', backupErr);
+      showToast(`バックアップの作成に失敗しました: ${(backupErr && backupErr.message) || '不明なエラー'}`, 'error', 6000);
+      return;
     } finally {
       if (typeof clearGlobalActivity === 'function') {
         clearGlobalActivity('maint');
       }
     }
 
-    if (backupResData && backupResData.filename) {
+    if (backupInfo && backupInfo.filename) {
       const openNow = await showConfirmModal({
         title: 'バックアップ作成完了 — 別ドライブへの退避案内',
         subtitle: '作成されたバックアップファイルを別のドライブやPC本体へコピーしておくと安心です',
         icon: 'database',
         headingPrefix: '最新のバックアップ ',
-        targetName: backupResData.filename,
+        targetName: backupInfo.filename,
         headingSuffix: ' を保存しました',
-        subPath: `${backupDirPath}\\${backupResData.filename}`,
+        subPath: `${backupDirPath}\\${backupInfo.filename}`,
         detailRows: [
           {
             label: 'バックアップDB:',
-            value: `${backupResData.filename} (${backupResData.size_formatted || ''})`,
+            value: `${backupInfo.filename}${backupInfo.size_formatted ? ` (${backupInfo.size_formatted})` : ''}`,
             color: '#22c55e',
           },
           {

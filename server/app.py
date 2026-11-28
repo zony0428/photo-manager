@@ -255,6 +255,36 @@ async def lifespan(app: FastAPI):
             except Exception as xmp_bf_err:
                 logger.warning(f"[Backfill] 初回 has_xmp バックフィルスキップ: {xmp_bf_err}")
 
+            # 初回のみ同一秒・同一サイズ誤統合リンクの分離復元・burst_seq補完・スタック再構築をバックグラウンド実行
+            try:
+                from .database.burst_repair import run_burst_integrity_repair
+                with get_connection() as conn:
+                    need_burst_repair = conn.execute(
+                        "SELECT 1 FROM migrations WHERE name = 'repair_burst_mismerge_v1'"
+                    ).fetchone() is None
+                if need_burst_repair:
+                    br_bg_res = run_burst_integrity_repair(
+                        directory_path=None,
+                        recursive=True,
+                        create_backup=True,
+                        skip_cloud_placeholders=True,
+                        is_background_migration=True,
+                    )
+                    with get_connection() as conn:
+                        conn.execute("INSERT OR IGNORE INTO migrations (name) VALUES ('repair_burst_mismerge_v1')")
+                        conn.commit()
+                    if br_bg_res.get("restored_photos", 0) > 0 or br_bg_res.get("burst_seq_found", 0) > 0:
+                        logger.info(
+                            f"[MIGRATE] repair_burst_mismerge_v1: "
+                            f"誤統合復元 {br_bg_res.get('restored_photos', 0)} 件, "
+                            f"連写番号補完 {br_bg_res.get('burst_seq_found', 0)} 件"
+                        )
+                        clear_folders_fs_cache()
+                        clear_api_photos_cache()
+                        broadcast_app_event("photos_updated", {"burst_repair": br_bg_res})
+            except Exception as br_bg_err:
+                logger.warning(f"[MIGRATE] バックグラウンド連写誤統合修復スキップ: {br_bg_err}")
+
             _t.sleep(10.0)
             while is_app_locked():
                 _t.sleep(3.0)
@@ -2517,12 +2547,46 @@ def api_vacuum_database():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/database/repair-bursts")
+def api_repair_bursts_database():
+    """同一秒・同一サイズの誤統合リンクをバイナリ照合で分離復元し、連写番号とスタックを再構築する"""
+    from .database.burst_repair import run_burst_integrity_repair
+    from .database import close_thread_connection
+    try:
+        result = run_burst_integrity_repair(
+            directory_path=None,
+            recursive=True,
+            create_backup=True,
+            skip_cloud_placeholders=False,
+        )
+        clear_folders_fs_cache()
+        clear_api_photos_cache()
+        if int(result.get("restored_photos") or 0) > 0:
+            def _bg_thumb_after_repair():
+                try:
+                    from .preload_thumbnails import preload_all_thumbnails
+                    preload_all_thumbnails()
+                except Exception as th_err:
+                    logger.warning(f"誤統合修復後のサムネイル再生成警告: {th_err}")
+                finally:
+                    try:
+                        close_thread_connection()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_bg_thumb_after_repair, daemon=True).start()
+        return {"status": "ok", "result": result}
+    except Exception as e:
+        logger.error(f"連写誤統合修復失敗: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/database/backup")
 def api_backup_database():
     """データベースを安全にバックアップし、世代管理を行う"""
     try:
         result = backup_database(max_backups=5)
-        return {"status": "ok", "result": result}
+        return {"status": "ok", **result, "result": result}
     except Exception as e:
         logger.error(f"データベースバックアップ失敗: {e}")
         raise HTTPException(status_code=500, detail=str(e))

@@ -709,24 +709,6 @@ def refresh_folder_diff(
         added_subdir_paths: List[str] = list(diff.get("added_subdir_paths") or [])
         deleted_dir_paths: List[str] = list(diff.get("deleted_dir_paths") or [])
 
-        if not dirty_direct_dirs and not added_subdir_paths and not deleted_dir_paths:
-            empty_res = {
-                "scanned": 0,
-                "total_files": 0,
-                "added": 0,
-                "updated": 0,
-                "relinked": 0,
-                "unchanged": 0,
-                "cleaned": 0,
-                "stacks_created": 0,
-                "added_or_updated": 0,
-                "exifless_updated": 0,
-                "exifless_merged": 0,
-                "affected_dirs": [],
-            }
-            _scanner.scan_tracker.finish(empty_res)
-            return empty_res
-
         ignored_set = {os.path.normpath(p).lower() for p in get_ignored_folders()}
         supported_ext = _scanner.SUPPORTED_EXTENSIONS
 
@@ -909,6 +891,41 @@ def refresh_folder_diff(
             except Exception as bf_err:
                 logger.warning(f"差分リフレッシュ レンズ補完警告 ({aff_dir}): {bf_err}")
 
+        burst_repaired_cnt = 0
+        burst_seq_found_cnt = 0
+        legacy_burst_dirs: List[str] = []
+        try:
+            from .database.burst_repair import (
+                backfill_missing_burst_seq,
+                find_legacy_invalid_burst_dirs,
+                repair_mismerged_burst_links,
+            )
+            br_res = repair_mismerged_burst_links(
+                directory_path=target_dir_str,
+                recursive=True,
+                create_backup=False,
+            )
+            burst_repaired_cnt = int(br_res.get("restored_photos") or 0)
+            for ad in br_res.get("affected_dirs") or []:
+                affected_dirs.add(ad)
+            bf_seq_res = backfill_missing_burst_seq(
+                directory_path=target_dir_str,
+                recursive=True,
+                skip_cloud_placeholders=False,
+            )
+            burst_seq_found_cnt = int(bf_seq_res.get("seq_found") or 0)
+            for ad in bf_seq_res.get("affected_dirs") or []:
+                affected_dirs.add(ad)
+            legacy_burst_dirs = find_legacy_invalid_burst_dirs(
+                directory_path=target_dir_str,
+                recursive=True,
+            )
+            for ld in legacy_burst_dirs:
+                affected_dirs.add(ld)
+            sorted_affected_dirs = sorted(affected_dirs)
+        except Exception as br_err:
+            logger.warning(f"差分リフレッシュ 連写修復警告: {br_err}")
+
         stacks_created = 0
         has_changes = (
             total_added > 0
@@ -916,6 +933,9 @@ def refresh_folder_diff(
             or total_relinked > 0
             or cleaned_count > 0
             or exifless_merged > 0
+            or burst_repaired_cnt > 0
+            or burst_seq_found_cnt > 0
+            or bool(legacy_burst_dirs)
         )
         if has_changes and sorted_affected_dirs:
             _scanner.scan_tracker.set_phase("stacks")
@@ -983,11 +1003,13 @@ def refresh_folder_diff(
             "added_or_updated": total_added + total_updated + total_relinked,
             "exifless_updated": exifless_updated,
             "exifless_merged": exifless_merged,
+            "burst_repaired": burst_repaired_cnt,
+            "burst_seq_found": burst_seq_found_cnt,
             "affected_dirs": sorted_affected_dirs,
         }
         _scanner.scan_tracker.finish(result)
 
-        if total_added > 0 or total_updated > 0 or total_relinked > 0:
+        if total_added > 0 or total_updated > 0 or total_relinked > 0 or burst_repaired_cnt > 0:
             def _bg_preload():
                 try:
                     from .preload_thumbnails import preload_all_thumbnails

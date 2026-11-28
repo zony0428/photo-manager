@@ -206,3 +206,11 @@ from .watermarks import (
     delete_watermark_asset,
 )
 
+# 連写誤統合修復・連写シーケンス補完
+from .burst_repair import (
+    repair_mismerged_burst_links,
+    backfill_missing_burst_seq,
+    find_legacy_invalid_burst_dirs,
+    run_burst_integrity_repair,
+)
+

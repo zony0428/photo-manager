@@ -10,6 +10,22 @@
 
 ---
 
+## v2.6.2 (2026-11-29)
+
+### 再スキャン・差分リフレッシュ完了トーストの誤統合修復枚数併記 ＆ 公開リリース統合
+- **フォルダ再スキャン・差分リフレッシュ時の連写修復連携と完了トースト修復枚数併記**（`server/folder_diff.py` / `frontend/js/folder_tree.js`）：誤統合を抱えた無変更フォルダでも差分リフレッシュ（`refresh_folder_diff`）時に連写誤統合修復・`burst_seq` 補完・スタック再計算が確実に動作するよう早期スキップ条件を見直し、再スキャン／リフレッシュ完了トーストに **`/ ○枚 誤統合修復`**（修復のみ発生時は **`○枚の誤統合を分離修復しました`**）を明示表示するようにしました（`v2.6.1` で追加した 32KB 境界パディング誤統合防止・MakerNote 連写スタック/修復・DB バックアップ信頼性改善を含む公開リリース版）。
+
+---
+
+## v2.6.1 (2026-11-28)
+
+### 32KB境界パディング連写の誤統合防止・MakerNote連写スタック/ソート修復 ＆ DBバックアップ信頼性改善
+- **同一秒・32KB境界パディング連写の誤統合防止と MakerNote 連写番号対応**（`server/makernote_seq.py` / `server/database/photos.py` / `server/database/duplicates.py` / `server/database/thumbnails.py` / `server/scanner.py` / `server/database/schema.py`）：Sony α 等の JPEG（32,768 バイト境界パディングかつ標準 EXIF `SubSecTimeOriginal` 欠落）で同一秒の連写コマが同一写真に誤統合されていた問題に対し、`burst_seq` 専用カラム（Sony `0xB04A` / Fujifilm `0x1101` / Panasonic `0x002B` の平文 MakerNote 抽出）とオンデマンド・バイナリサンプルハッシュ照合を導入して確実に別コマ分離するよう修正しました。あわせてサムネイル再利用条件もハッシュ検証済みまたは `subsec_time` 一致に厳格化しています。
+- **3段階連写スタックルール・撮影日時ソート統一 ＆ 既存DB修復ツール**（`server/database/stacks.py` / `server/database/burst_repair.py` / `server/folder_diff.py` / `server/app.py` / `frontend/js/mobile.js` / `frontend/js/folder_tree.js`）：連写スタックを「第1優先: `subsec_time` → 第2優先: `burst_seq > 0` の単調増加 → 第3優先: いずれも無ければ連写スタックしない（露出ブラケットと `thmod_` 派生は維持）」へ整理し、PC／モバイルの撮影日時ソート順を `date_taken / subsec_time / burst_seq / file_name` で統一しました。さらに設定「データベース管理」の「連写・同一サイズ写真の誤統合修復 ＆ スタック再計算」ボタン、起動後バックグラウンド移行、およびフォルダ再スキャン時の自動修復を実装しています。
+- **DBバックアップ信頼性・UI案内・定期リマインダの修正**（`server/database/stats.py` / `server/database/burst_repair.py` / `server/app.py` / `frontend/js/folder_tree.js` / `frontend/js/maintenance_reminders.js`）：`backup_database()` 内の稼働中スレッド接続強制切断を撤廃して SQLite Online Backup API フォールバック＋1GB ロック域ガード＋WAL解除単体完結化＋整合性検証を実施し、自動修復時の `Cannot operate on a closed database.` 落ちと事前バックアッププレフィックス混在を解消しました。あわせて `POST /api/database/backup` 応答とフロント参照の不整合によるファイル名欠落・退避案内モーダル不発、および定期バックアップ確認モーダルでのエラー無言握りつぶし・失敗前非表示記録・モーダル待機競合を修正しています。
+
+---
+
 ## v2.6.0 (2026-11-25)
 
 ### Art Framer 5ステップ化（非破壊調整＆光学レンズ演出）・最前面フォルダ選択ダイアログ刷新＆全体監査強化

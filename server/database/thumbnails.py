@@ -182,25 +182,66 @@ def find_existing_thumbnail_for_duplicate(
     file_size: int,
     date_taken: Optional[str] = None,
     exclude_photo_id: Optional[int] = None,
+    content_key: Optional[str] = None,
+    subsec_time: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    同一特徴量（撮影日時またはシフト前元撮影日時・ファイルサイズ）を持つ別の写真で、
-    既に生成済みのサムネイルBLOBが存在すれば取得する。
-    画像デコードおよびWebP再圧縮を完全にスキップして高速再利用するために使用する。
+    確実に同一コンテンツと識別できる重複写真（content_key のバイナリハッシュ一致、
+    または有効な subsec_time を含む同一キー）の既存サムネイルBLOBを安全に再利用する。
     """
-    if not date_taken or file_size <= 0:
+    if file_size <= 0:
         return None
 
     with get_connection() as conn:
         cursor = conn.cursor()
-        query = """
-            SELECT t.data, t.width, t.height, p.id as source_photo_id
-            FROM thumbnails t
-            INNER JOIN photos p ON t.photo_id = p.id
-            WHERE p.file_size = ?
-              AND (p.date_taken = ? OR p.original_date_taken = ?)
-        """
-        params: List[Any] = [file_size, date_taken, date_taken]
+        ck = (content_key or "").strip()
+        sub = (subsec_time or "").strip()
+
+        if ck:
+            has_hash = ck.startswith("hash:") or ("|h:" in ck)
+            if has_hash:
+                query = """
+                    SELECT t.data, t.width, t.height, p.id as source_photo_id
+                    FROM thumbnails t
+                    INNER JOIN photos p ON t.photo_id = p.id
+                    WHERE p.content_key = ?
+                """
+                params: List[Any] = [ck]
+            elif sub:
+                query = """
+                    SELECT t.data, t.width, t.height, p.id as source_photo_id
+                    FROM thumbnails t
+                    INNER JOIN photos p ON t.photo_id = p.id
+                    WHERE p.content_key = ?
+                      AND p.subsec_time = ?
+                """
+                params = [ck, sub]
+            else:
+                # サブ秒もハッシュも無い同一秒・同一サイズでは別コマ汚染を防ぐため流用しない
+                return None
+        elif date_taken and sub:
+            query = """
+                SELECT t.data, t.width, t.height, p.id as source_photo_id
+                FROM thumbnails t
+                INNER JOIN photos p ON t.photo_id = p.id
+                WHERE p.file_size = ?
+                  AND (p.date_taken = ? OR p.original_date_taken = ?)
+                  AND p.subsec_time = ?
+            """
+            params = [file_size, date_taken, date_taken, sub]
+        elif date_taken:
+            query = """
+                SELECT t.data, t.width, t.height, p.id as source_photo_id
+                FROM thumbnails t
+                INNER JOIN photos p ON t.photo_id = p.id
+                WHERE p.file_size = ?
+                  AND (p.date_taken = ? OR p.original_date_taken = ?)
+                  AND p.subsec_time IS NOT NULL AND p.subsec_time != ''
+            """
+            params = [file_size, date_taken, date_taken]
+        else:
+            return None
+
         if exclude_photo_id:
             query += " AND p.id != ?"
             params.append(exclude_photo_id)

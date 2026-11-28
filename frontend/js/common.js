@@ -279,6 +279,7 @@ const elements = {
   dbMaintDbSize: document.getElementById('dbMaintDbSize'),
   dbMaintThumbCount: document.getElementById('dbMaintThumbCount'),
   dbMaintWalSize: document.getElementById('dbMaintWalSize'),
+  dbMaintRepairBurstsBtn: document.getElementById('dbMaintRepairBurstsBtn'),
   dbMaintVacuumBtn: document.getElementById('dbMaintVacuumBtn'),
   dbMaintBackupInfoText: document.getElementById('dbMaintBackupInfoText'),
   dbMaintBackupBtn: document.getElementById('dbMaintBackupBtn'),

@@ -63,6 +63,8 @@ GitHub Releases 投稿用に作成されたバージョン別リリースノー�
 
 | バージョン | 主な更新内容 | ファイル |
 | :--- | :--- | :--- |
+| **v2.6.2** | フォルダ再スキャン・差分リフレッシュ時の誤統合修復連携＆完了トースト修復件数併記（`v2.6.1` の連写誤統合防止・DBバックアップ改善を統合公開） | [RELEASE_NOTES_v2.6.2.md](release_notes/RELEASE_NOTES_v2.6.2.md) |
+| **v2.6.1** | 32KB境界パディング連写の誤統合防止・MakerNote連写スタック/ソート修復・既存DB修復ツール ＆ DBオンラインバックアップ信頼性/定期案内UI改善 | [RELEASE_NOTES_v2.6.1.md](release_notes/RELEASE_NOTES_v2.6.1.md) |
 | **v2.6.0** | Art Framer 5ステップ化（`[0.調整]` 非破壊戻り＆`[2.演出]` ぐるぐる/バブルボケ＋非使用設定）・Windows最前面COMフォルダ選択ダイアログ刷新＆全モーダル誤閉鎖ガード | [RELEASE_NOTES_v2.6.0.md](release_notes/RELEASE_NOTES_v2.6.0.md) |
 | **v2.5.4** | モバイルArt Framerへの非破壊調整反映・Androidジャーナル基準値永続化・クイックSNS共有/Duel/WebViewキャッシュ/同期サムネイル整合修正 | [RELEASE_NOTES_v2.5.4.md](release_notes/RELEASE_NOTES_v2.5.4.md) |
 | **v2.5.3** | Android USB接続時の母艦カタログ完全Read-Only自動差分ダウンリンク（母艦→モバイル片方向専用警告付き）＆モバイル版「母艦へ収納」の重複スキップ表示整理・計上修正 | [RELEASE_NOTES_v2.5.3.md](release_notes/RELEASE_NOTES_v2.5.3.md) |

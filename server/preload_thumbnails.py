@@ -90,7 +90,8 @@ def preload_all_thumbnails(batch_size: int = 50):
             cursor = conn.cursor()
             # 未生成の写真を抽出（非破壊調整値も含める）
             cursor.execute("""
-                SELECT p.id, p.file_path, p.file_name, p.file_size, p.date_taken, p.original_date_taken, p.is_raw, p.volume_serial,
+                SELECT p.id, p.file_path, p.file_name, p.file_size, p.date_taken, p.original_date_taken,
+                       p.subsec_time, p.content_key, p.is_raw, p.volume_serial,
                        p.rotation, p.fine_angle, p.crop_x, p.crop_y, p.crop_w, p.crop_h,
                        p.brightness, p.contrast, p.saturation
                 FROM photos p
@@ -120,7 +121,13 @@ def preload_all_thumbnails(batch_size: int = 50):
             dt = row.get("date_taken")
             sz = row.get("file_size") or 0
             if dt and sz > 0:
-                dup_thumb = find_existing_thumbnail_for_duplicate(file_size=sz, date_taken=dt, exclude_photo_id=p_id)
+                dup_thumb = find_existing_thumbnail_for_duplicate(
+                    file_size=sz,
+                    date_taken=dt,
+                    exclude_photo_id=p_id,
+                    content_key=row.get("content_key"),
+                    subsec_time=row.get("subsec_time"),
+                )
                 if dup_thumb:
                     target_path, _ = resolve_portable_path(row["file_path"], expected_serial=row.get("volume_serial"))
                     fh = compute_thumbnail_hash(str(target_path))

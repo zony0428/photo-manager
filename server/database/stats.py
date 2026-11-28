@@ -16,14 +16,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import connection as _db_conn
-from .connection import CACHE_DIR, _local_db, close_all_connections, get_connection
+from .connection import CACHE_DIR, close_all_connections, get_connection
 
 logger = logging.getLogger(__name__)
 
 BACKUP_DIR = CACHE_DIR / "backups"
 WEEKLY_BACKUP_REMINDER_DAYS = 7
 _backup_lock = threading.Lock()
-_BACKUP_FILENAME_RE = re.compile(r"^library_backup_(\d{8})_(\d{6})\.db$")
+_BACKUP_FILENAME_RE = re.compile(r"^library_backup_(\d{8})_(\d{6})(?:_\d+)?\.db$")
+_BACKUP_PREFIX_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_WIN_1GB_LOCK_SAFE_LIMIT = 0x3F000000  # Windows SQLite 1GB ロック領域 (0x40000000) 手前の上限
 
 
 def _resolve_backup_timestamp(path: Path, st_mtime: float, now_ts: Optional[float] = None) -> float:
@@ -285,36 +287,58 @@ def vacuum_database() -> Dict[str, Any]:
     }
 
 
-def backup_database(max_backups: int = 5) -> Dict[str, Any]:
+def _extract_backup_timestamp(path: Path, st_mtime: float, now_ts: Optional[float] = None) -> float:
+    """任意プレフィックスのバックアップファイル名 (YYYYMMDD_HHMMSS[_N].db) から作成エポック時刻を推定する"""
+    m = re.search(r"_(\d{8})_(\d{6})(?:_\d+)?\.db$", path.name)
+    if m:
+        try:
+            dt_fn = datetime.strptime(f"{m.group(1)}_{m.group(2)}", "%Y%m%d_%H%M%S")
+            fn_ts = dt_fn.timestamp()
+            ref_now = time.time() if now_ts is None else float(now_ts)
+            if fn_ts <= ref_now + 300.0:
+                return fn_ts
+        except Exception as e:
+            logger.debug(f"バックアップ日時解析スキップ ({path.name}): {e}")
+    return float(st_mtime)
+
+
+def backup_database(max_backups: int = 5, prefix: str = "library_backup") -> Dict[str, Any]:
     """
-    WALチェックポイント完全フラッシュ ＋ Win32 CopyFileExW 高速カーネルコピーにより、
-    稼働中のDBを100%整合性を保ったまま高速にバックアップする（チェックポイントビジー時は Online Backup API に自動フォールバック）。
-    最大保持数 (max_backups) を超える古いバックアップは自動削除（世代管理）する。
+    稼働中のDBを他スレッドの接続を破壊せずに整合性100%でオンラインバックアップする。
+    prefix を指定することで手動バックアップ（library_backup）と修復前自動バックアップを世代管理ごと分離できる。
     """
+    clean_prefix = str(prefix or "library_backup").strip()
+    if not _BACKUP_PREFIX_RE.match(clean_prefix):
+        raise ValueError(f"不正なバックアッププレフィックスです: {prefix}")
+
     b_dir = _active_backup_dir()
     db_p = _active_db_path()
     b_dir.mkdir(parents=True, exist_ok=True)
+    if not db_p.exists():
+        raise FileNotFoundError(f"バックアップ対象のデータベースが見つかりません: {db_p}")
 
     with _backup_lock:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_path = b_dir / f"library_backup_{timestamp}.db"
+        backup_path = b_dir / f"{clean_prefix}_{timestamp}.db"
         suffix_idx = 1
         while backup_path.exists():
-            backup_path = b_dir / f"library_backup_{timestamp}_{suffix_idx}.db"
+            backup_path = b_dir / f"{clean_prefix}_{timestamp}_{suffix_idx}.db"
             suffix_idx += 1
-        # アイドル状態のスレッドローカル接続がWALチェックポイントを阻害しないよう一旦解放
-        close_all_connections()
+
+        with _db_conn._all_connections_lock:
+            other_conns_open = len(_db_conn._all_connections) > 0
 
         copied_fast = False
         conn = sqlite3.connect(str(db_p), timeout=60, isolation_level=None)
         conn.create_function("tetheract_v170_guard", 0, lambda: 1, deterministic=True)
+        conn.create_function("solar_altitude", 3, _db_conn.calc_solar_altitude)
         try:
             try:
-                # 1. WALログを本体 library.db へ100%書き戻して切り詰める
+                # 1. WALログの本体書き戻しを試行し、他接続なし・1GB未満のときのみカーネル高速コピーを使う
                 chk_row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                 busy = int(chk_row[0]) if chk_row else 1
-                if busy == 0 and db_p.exists():
-                    # 2. コピー中の新規書き込みをブロックした状態で OS カーネル高速コピーを実行
+                db_bytes = db_p.stat().st_size if db_p.exists() else 0
+                if not other_conns_open and busy == 0 and 0 < db_bytes < _WIN_1GB_LOCK_SAFE_LIMIT:
                     conn.execute("BEGIN IMMEDIATE")
                     try:
                         copied_fast = _fast_copy_db_file(db_p, backup_path)
@@ -324,7 +348,7 @@ def backup_database(max_backups: int = 5) -> Dict[str, Any]:
                 logger.warning(f"高速DBコピーからOnline Backup APIへフォールバックします: {fast_err}")
                 copied_fast = False
 
-            # 3. 万一別スレッドの読み取り等でWALが完全に空にならなかった場合は SQLite Online Backup API で安全にコピー
+            # 2. 他スレッド稼働中や1GB以上の場合は SQLite Online Backup API で安全にオンラインコピーする
             if not copied_fast:
                 if backup_path.exists():
                     try:
@@ -333,40 +357,68 @@ def backup_database(max_backups: int = 5) -> Dict[str, Any]:
                         pass
                 dest_conn = sqlite3.connect(str(backup_path), timeout=60)
                 try:
-                    dest_conn.execute("PRAGMA journal_mode = OFF")
+                    dest_conn.execute("PRAGMA journal_mode = DELETE")
                     dest_conn.execute("PRAGMA synchronous = OFF")
-                    conn.backup(dest_conn)
+                    conn.backup(dest_conn, pages=4000, sleep=0.002)
                 finally:
                     dest_conn.close()
         finally:
             conn.close()
 
-    if backup_path.exists():
+        # 3. バックアップを単体完結化（WALヘッダ解除・副作用ファイル抑止）およびオープン検証する
         try:
-            os.utime(backup_path, None)
-        except OSError as utime_err:
-            logger.debug(f"バックアップ mtime 更新スキップ ({backup_path.name}): {utime_err}")
-
-    backup_size = backup_path.stat().st_size if backup_path.exists() else 0
-
-    # 世代管理: 最新 max_backups 件を残し、古いバックアップを削除
-    deleted_count = 0
-    now_ts_prune = time.time()
-    try:
-        existing_files = sorted(
-            b_dir.glob("library_backup_*.db"),
-            key=lambda x: _resolve_backup_timestamp(x, float(x.stat().st_mtime), now_ts_prune),
-            reverse=True,
-        )
-        if len(existing_files) > max_backups:
-            for old_file in existing_files[max_backups:]:
+            ver_conn = sqlite3.connect(str(backup_path), timeout=60, isolation_level=None)
+            ver_conn.create_function("tetheract_v170_guard", 0, lambda: 1, deterministic=True)
+            ver_conn.create_function("solar_altitude", 3, _db_conn.calc_solar_altitude)
+            try:
+                ver_conn.execute("PRAGMA journal_mode = DELETE")
+                ver_conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+            finally:
+                ver_conn.close()
+        except Exception as ver_err:
+            if backup_path.exists():
                 try:
-                    old_file.unlink()
-                    deleted_count += 1
-                except Exception as e:
-                    logger.warning(f"古いバックアップの削除失敗 ({old_file.name}): {e}")
-    except Exception as e:
-        logger.warning(f"バックアップ世代管理クリーンアップエラー: {e}")
+                    backup_path.unlink()
+                except Exception:
+                    pass
+            raise RuntimeError(f"生成したバックアップファイルの整合性検証に失敗しました: {ver_err}") from ver_err
+
+        for sidecar_ext in ("-wal", "-shm", "-journal"):
+            sc = Path(str(backup_path) + sidecar_ext)
+            if sc.exists():
+                try:
+                    sc.unlink()
+                except Exception:
+                    pass
+
+        if backup_path.exists():
+            try:
+                os.utime(backup_path, None)
+            except OSError as utime_err:
+                logger.debug(f"バックアップ mtime 更新スキップ ({backup_path.name}): {utime_err}")
+
+        backup_size = backup_path.stat().st_size if backup_path.exists() else 0
+        if backup_size <= 0:
+            raise RuntimeError("バックアップファイルが空（0バイト）のまま作成されました")
+
+        # 世代管理: 同一 prefix のファイルを最新 max_backups 件残して古いものを削除
+        deleted_count = 0
+        now_ts_prune = time.time()
+        try:
+            existing_files = sorted(
+                b_dir.glob(f"{clean_prefix}_*.db"),
+                key=lambda x: _extract_backup_timestamp(x, float(x.stat().st_mtime), now_ts_prune),
+                reverse=True,
+            )
+            if len(existing_files) > max_backups:
+                for old_file in existing_files[max_backups:]:
+                    try:
+                        old_file.unlink()
+                        deleted_count += 1
+                    except Exception as e:
+                        logger.warning(f"古いバックアップの削除失敗 ({old_file.name}): {e}")
+        except Exception as e:
+            logger.warning(f"バックアップ世代管理クリーンアップエラー: {e}")
 
     info = get_backup_info()
 
@@ -382,6 +434,7 @@ def backup_database(max_backups: int = 5) -> Dict[str, Any]:
     return {
         "status": "success",
         "filename": backup_path.name,
+        "prefix": clean_prefix,
         "size": backup_size,
         "size_formatted": format_bytes(backup_size),
         "total_backups": info["count"],

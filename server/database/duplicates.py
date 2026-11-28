@@ -6,7 +6,7 @@
 
 import os
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .connection import get_connection
 from .thumbnails import compute_thumbnail_hash
@@ -84,13 +84,28 @@ def find_duplicate_photo_match(
     camera_model: Optional[str] = None,
     exclude_photo_id: Optional[int] = None,
     file_name: Optional[str] = None,
+    file_path: Optional[str] = None,
+    volume_serial: Optional[str] = None,
+    subsec_time: Optional[str] = None,
+    burst_seq: Optional[int] = None,
+    shutter_speed: Optional[str] = None,
+    exposure_bias: Optional[float] = None,
+    content_key: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    指定された特徴量（ファイルサイズ、撮影日時／シフト前元日時、カメラ機種、ファイル名）と一致する
-    既存の写真レコードを高速に検索する。
+    指定された特徴量と一致する既存の写真レコードを検索する。
+    同一秒・同一サイズの別コマへの誤継承を防ぐため、詳細メタデータ・フレーム連番・実ファイルサンプルハッシュを照合する。
     """
     if not file_size or file_size <= 0:
         return None
+
+    from .photos import (
+        _extract_ckey_hash_suffix,
+        _has_distinct_camera_frame_numbers,
+        _is_same_photo_metadata,
+        _resolve_candidate_online_hash,
+    )
+    from ..scanner import compute_file_sample_hash, resolve_portable_path
 
     priority_order_sql = """
         ORDER BY
@@ -105,8 +120,61 @@ def find_duplicate_photo_match(
             (CASE WHEN gps_source IN ('copied', 'manual', 'inferred') OR latitude IS NOT NULL THEN 1 ELSE 0 END) DESC,
             (CASE WHEN EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.photo_id = photos.id) THEN 1 ELSE 0 END) DESC,
             id ASC
-        LIMIT 1
+        LIMIT 20
     """
+
+    probe_meta = {
+        "file_name": file_name,
+        "subsec_time": subsec_time,
+        "burst_seq": burst_seq,
+        "shutter_speed": shutter_speed,
+        "exposure_bias": exposure_bias,
+        "content_key": content_key,
+    }
+    new_online = False
+    new_hash: Optional[str] = None
+    hash_computed = False
+
+    def _get_new_hash() -> Tuple[bool, Optional[str]]:
+        nonlocal new_online, new_hash, hash_computed
+        if hash_computed:
+            return new_online, new_hash
+        hash_computed = True
+        if file_path:
+            res_p, is_on = resolve_portable_path(file_path, expected_serial=(volume_serial or None))
+            if is_on and res_p and res_p.is_file():
+                new_online = True
+                new_hash = compute_file_sample_hash(res_p)
+        return new_online, new_hash
+
+    def _filter_candidates(cursor: Any, rows: List[Any]) -> Optional[Dict[str, Any]]:
+        for r in rows:
+            if not _is_same_photo_metadata(r, probe_meta):
+                continue
+            cand_ckey = r["content_key"] if "content_key" in r.keys() else None
+            cand_hash_emb = _extract_ckey_hash_suffix(cand_ckey)
+            new_ckey_hash = _extract_ckey_hash_suffix(content_key)
+            if cand_hash_emb and new_ckey_hash and cand_hash_emb != new_ckey_hash:
+                continue
+
+            is_on, cur_hash = _get_new_hash()
+            if is_on and cur_hash:
+                if cand_hash_emb:
+                    if cand_hash_emb != cur_hash:
+                        continue
+                    return dict(r)
+                cand_hash = _resolve_candidate_online_hash(cursor, r)
+                if cand_hash:
+                    if cand_hash != cur_hash:
+                        continue
+                    return dict(r)
+                # 候補の全リンクがオフラインの場合: サブ秒なしの同一プレフィックス別連番コマは除外
+                cand_sub = str(r["subsec_time"] or "").strip() if "subsec_time" in r.keys() and r["subsec_time"] is not None else ""
+                cur_sub = str(subsec_time or "").strip()
+                if not cand_sub and not cur_sub and _has_distinct_camera_frame_numbers(r["file_name"], file_name):
+                    continue
+            return dict(r)
+        return None
 
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -127,14 +195,14 @@ def find_duplicate_photo_match(
                     base_where + " AND camera_model = ? " + priority_order_sql,
                     params + [camera_model],
                 )
-                row = cursor.fetchone()
-                if row:
-                    return dict(row)
+                hit = _filter_candidates(cursor, cursor.fetchall())
+                if hit:
+                    return hit
 
             cursor.execute(base_where + priority_order_sql, params)
-            row = cursor.fetchone()
-            if row:
-                return dict(row)
+            hit = _filter_candidates(cursor, cursor.fetchall())
+            if hit:
+                return hit
 
         if not date_taken and file_name:
             query_no_dt = """
@@ -146,9 +214,9 @@ def find_duplicate_photo_match(
                 query_no_dt += " AND id != ?"
                 params_no_dt.append(exclude_photo_id)
             cursor.execute(query_no_dt + priority_order_sql, params_no_dt)
-            row = cursor.fetchone()
-            if row:
-                return dict(row)
+            hit = _filter_candidates(cursor, cursor.fetchall())
+            if hit:
+                return hit
 
         return None
 

@@ -7,6 +7,7 @@ import bisect
 from datetime import datetime, timedelta
 import logging
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -41,12 +42,95 @@ def _drive_relative_tail(path_str: Optional[str]) -> str:
     return ""
 
 
+_CAMERA_FRAME_STEM_RE = re.compile(r"^([A-Za-z_]{1,8}?)(\d{3,8})$")
+
+
+def _strip_ckey_hash_suffix(ckey: Optional[str]) -> str:
+    """content_key から誤統合分離用の '|h:<hash>' サフィックスを除去したベース部分を返す"""
+    s = str(ckey or "").strip()
+    idx = s.find("|h:")
+    return s[:idx] if idx >= 0 else s
+
+
+def _extract_ckey_hash_suffix(ckey: Optional[str]) -> Optional[str]:
+    """content_key に含まれるサンプルハッシュ（'hash:<h>|...' または '...|h:<h>'）を取り出す"""
+    s = str(ckey or "").strip()
+    if s.startswith("hash:"):
+        return s.split("|", 1)[0][5:] or None
+    idx = s.find("|h:")
+    if idx >= 0:
+        rest = s[idx + 3:]
+        return rest.split("|", 1)[0] or None
+    return None
+
+
+def _has_distinct_camera_frame_numbers(name_a: Optional[str], name_b: Optional[str]) -> bool:
+    """拡張子を除いたファイル名が同じカメラ連番プレフィックスかつ異なるコマ番号であるか判定する"""
+    if not name_a or not name_b:
+        return False
+    stem_a = os.path.splitext(str(name_a).strip())[0]
+    stem_b = os.path.splitext(str(name_b).strip())[0]
+    if stem_a.lower() == stem_b.lower():
+        return False
+    m_a = _CAMERA_FRAME_STEM_RE.match(stem_a)
+    m_b = _CAMERA_FRAME_STEM_RE.match(stem_b)
+    if not m_a or not m_b:
+        return False
+    return m_a.group(1).lower() == m_b.group(1).lower() and m_a.group(2) != m_b.group(2)
+
+
+def _resolve_candidate_online_hash(cursor: Any, cand_row: Any) -> Optional[str]:
+    """候補写真レコード（およびその photo_links）から最初に実在オンライン確認できたファイルのサンプルハッシュを返す"""
+    from ..scanner import compute_file_sample_hash, resolve_portable_path
+
+    tried = set()
+    cand_paths: List[Tuple[str, Optional[str]]] = []
+    rep_fp = cand_row["file_path"] if "file_path" in cand_row.keys() else None
+    rep_vsn = cand_row["volume_serial"] if "volume_serial" in cand_row.keys() else None
+    if rep_fp:
+        cand_paths.append((rep_fp, rep_vsn or None))
+
+    cand_pid = int(cand_row["id"])
+    cursor.execute(
+        "SELECT file_path, volume_serial FROM photo_links WHERE photo_id = ? ORDER BY is_primary DESC, id ASC",
+        (cand_pid,),
+    )
+    for lk in cursor.fetchall():
+        lk_fp = lk["file_path"]
+        lk_vsn = lk["volume_serial"] or None
+        if lk_fp:
+            cand_paths.append((lk_fp, lk_vsn))
+
+    for fp_raw, vsn_val in cand_paths:
+        clean_cand = _strip_vsn_prefix_raw(fp_raw)
+        if not clean_cand or clean_cand.startswith("vsn://"):
+            continue
+        key = (clean_cand.lower(), (vsn_val or "").upper())
+        if key in tried:
+            continue
+        tried.add(key)
+        res_p, is_on = resolve_portable_path(clean_cand, expected_serial=vsn_val)
+        if is_on and res_p and os.path.isfile(str(res_p)):
+            h_val = compute_file_sample_hash(res_p)
+            if h_val:
+                return h_val
+    return None
+
+
 def _is_same_photo_metadata(a: Any, b: Any) -> bool:
     """2つの写真メタデータが同一秒・同一サイズの別コマ（連写・ブラケット）ではなく同一画像であるか判定する"""
     sub_a = str(a["subsec_time"] if "subsec_time" in a.keys() and a["subsec_time"] is not None else "").strip()
     sub_b = str(b.get("subsec_time") or "").strip() if isinstance(b, dict) else str(b["subsec_time"] or "").strip()
     if sub_a and sub_b and sub_a != sub_b:
         return False
+    bs_a = a["burst_seq"] if "burst_seq" in a.keys() else None
+    bs_b = b.get("burst_seq") if isinstance(b, dict) else (b["burst_seq"] if "burst_seq" in b.keys() else None)
+    if bs_a is not None and bs_b is not None:
+        try:
+            if int(bs_a) > 0 and int(bs_b) > 0 and int(bs_a) != int(bs_b):
+                return False
+        except (ValueError, TypeError):
+            pass
     ss_a = str(a["shutter_speed"] if "shutter_speed" in a.keys() and a["shutter_speed"] is not None else "").strip()
     ss_b = str(b.get("shutter_speed") or "").strip() if isinstance(b, dict) else str(b["shutter_speed"] or "").strip()
     if ss_a and ss_b and ss_a != ss_b:
@@ -68,7 +152,7 @@ def _compute_content_key(meta: Dict[str, Any]) -> Optional[str]:
     if fsize <= 0:
         return None
     existing_ck = str(meta.get("content_key") or "").strip()
-    if existing_ck.startswith("hash:"):
+    if existing_ck.startswith("hash:") or "|h:" in existing_ck:
         return existing_ck
     is_raw_flag = 1 if int(meta.get("is_raw") or 0) == 1 else 0
     chash = str(meta.get("content_hash") or "").strip()
@@ -83,6 +167,14 @@ def _compute_content_key(meta: Dict[str, Any]) -> Optional[str]:
         subsec = str(meta.get("subsec_time") or "").strip()
         if subsec:
             extra_parts.append(f"ss:{subsec}")
+        else:
+            bseq = meta.get("burst_seq")
+            if bseq is not None:
+                try:
+                    if int(bseq) > 0:
+                        extra_parts.append(f"seq:{int(bseq)}")
+                except (ValueError, TypeError):
+                    pass
         shutter = str(meta.get("shutter_speed") or "").strip()
         if shutter:
             extra_parts.append(f"tv:{shutter}")
@@ -447,6 +539,13 @@ def _sanitize_photo_data(photo_data: Dict[str, Any]) -> Dict[str, Any]:
     clean_data.setdefault("focal_length", None)
     clean_data.setdefault("lens_model", None)
     clean_data.setdefault("subsec_time", None)
+    if clean_data.get("burst_seq") is not None:
+        try:
+            clean_data["burst_seq"] = int(clean_data["burst_seq"])
+        except (ValueError, TypeError):
+            clean_data["burst_seq"] = None
+    else:
+        clean_data["burst_seq"] = None
     clean_data.setdefault("is_raw", 0)
     clean_data.setdefault("raw_format", None)
     clean_data.setdefault("paired_raw_path", None)
@@ -541,7 +640,7 @@ def _upsert_single_photo_in_tx(
             (clean_fp,),
         )
         for cand in cursor.fetchall():
-            if not ckey or not cand["p_ckey"] or cand["p_ckey"] == ckey:
+            if not ckey or not cand["p_ckey"] or _strip_ckey_hash_suffix(cand["p_ckey"]) == _strip_ckey_hash_suffix(ckey):
                 link_row = cand
                 break
 
@@ -551,7 +650,7 @@ def _upsert_single_photo_in_tx(
         p_row = cursor.fetchone()
         if p_row:
             old_ckey = p_row["content_key"]
-            if old_ckey and ckey and old_ckey != ckey and int(p_row["link_count"] or 1) > 1:
+            if old_ckey and ckey and _strip_ckey_hash_suffix(old_ckey) != _strip_ckey_hash_suffix(ckey) and int(p_row["link_count"] or 1) > 1:
                 # 他メディアに別リンクが残っている状態で、このパスだけ別画像に書き換わった場合は旧リンクを切り離す
                 cursor.execute("DELETE FROM photo_links WHERE id = ?", (link_row["id"],))
                 _sync_photo_links_state(cursor, pid)
@@ -616,6 +715,7 @@ def _upsert_single_photo_in_tx(
                             ELSE COALESCE(:lens_model, photos.lens_model)
                         END,
                         subsec_time = COALESCE(:subsec_time, photos.subsec_time),
+                        burst_seq = COALESCE(:burst_seq, photos.burst_seq),
                         is_raw = COALESCE(:is_raw, photos.is_raw),
                         raw_format = COALESCE(:raw_format, photos.raw_format),
                         has_xmp = COALESCE(:has_xmp, photos.has_xmp, 0),
@@ -625,7 +725,11 @@ def _upsert_single_photo_in_tx(
                         country = CASE WHEN photos.gps_source IN ('copied', 'manual', 'inferred', 'fieldlog') THEN photos.country ELSE COALESCE(:country, photos.country) END,
                         state = CASE WHEN photos.gps_source IN ('copied', 'manual', 'inferred', 'fieldlog') THEN photos.state ELSE COALESCE(:state, photos.state) END,
                         city = CASE WHEN photos.gps_source IN ('copied', 'manual', 'inferred', 'fieldlog') THEN photos.city ELSE COALESCE(:city, photos.city) END,
-                        content_key = CASE WHEN :content_key LIKE 'hash:%' THEN :content_key ELSE COALESCE(photos.content_key, :content_key) END,
+                        content_key = CASE
+                            WHEN :content_key LIKE 'hash:%' OR :content_key LIKE '%|h:%' THEN :content_key
+                            WHEN photos.content_key LIKE 'hash:%' OR photos.content_key LIKE '%|h:%' THEN photos.content_key
+                            ELSE COALESCE(photos.content_key, :content_key)
+                        END,
                         is_unlinked = 0,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = :target_id
@@ -639,8 +743,30 @@ def _upsert_single_photo_in_tx(
             link_row = None
 
     # 2. 同一画像 (content_key 一致) の既存 photos エンティティを探索
+    #    同一秒・同一32KBサイズ境界パディング等で衝突した場合はオンデマンドでバイナリサンプルハッシュを照合し誤統合を防ぐ
     target_photo = None
-    if ckey:
+    collision_detected = False
+    new_file_online = False
+    new_file_hash: Optional[str] = None
+    new_hash_probed = False
+
+    def _get_new_file_sample_hash() -> Tuple[bool, Optional[str]]:
+        nonlocal new_file_online, new_file_hash, new_hash_probed
+        if new_hash_probed:
+            return new_file_online, new_file_hash
+        new_hash_probed = True
+        if clean_fp and not clean_fp.startswith("vsn://"):
+            try:
+                from ..scanner import compute_file_sample_hash, resolve_portable_path
+                res_p, is_on = resolve_portable_path(clean_fp, expected_serial=(vsn_norm or None))
+                if is_on and res_p and os.path.isfile(str(res_p)):
+                    new_file_online = True
+                    new_file_hash = compute_file_sample_hash(res_p)
+            except Exception as h_err:
+                logger.debug(f"新規写真サンプルハッシュ確認スキップ ({clean_fp}): {h_err}")
+        return new_file_online, new_file_hash
+
+    if ckey and ckey.startswith("hash:"):
         cursor.execute(
             """
             SELECT * FROM photos
@@ -696,25 +822,93 @@ def _upsert_single_photo_in_tx(
                     target_photo = cand
                     break
 
-    if not target_photo and clean_data.get("date_taken") and int(clean_data.get("file_size") or 0) > 0:
-        dt_val = clean_data["date_taken"]
-        fsize = int(clean_data["file_size"])
-        is_raw_val = 1 if int(clean_data.get("is_raw") or 0) == 1 else 0
-        cursor.execute(
-            """
-            SELECT * FROM photos
-            WHERE file_size = ? AND COALESCE(is_raw, 0) = ?
-              AND (date_taken = ? OR original_date_taken = ?)
-            ORDER BY COALESCE(is_unlinked, 0) ASC,
-                     (CASE WHEN rating != 0 OR is_favorite != 0 THEN 1 ELSE 0 END) DESC,
-                     id ASC
-            """,
-            (fsize, is_raw_val, dt_val, dt_val),
-        )
-        for cand in cursor.fetchall():
-            if _is_same_photo_metadata(cand, clean_data):
-                target_photo = cand
-                break
+    if not target_photo and not (ckey and ckey.startswith("hash:")):
+        cand_rows: List[Any] = []
+        seen_cand_ids = set()
+        if ckey:
+            base_ckey = _strip_ckey_hash_suffix(ckey)
+            cursor.execute(
+                """
+                SELECT * FROM photos
+                WHERE content_key = ? OR content_key LIKE ?
+                ORDER BY COALESCE(is_unlinked, 0) ASC,
+                         (CASE WHEN rating != 0 OR is_favorite != 0 THEN 1 ELSE 0 END) DESC,
+                         id ASC
+                """,
+                (base_ckey, base_ckey + "|h:%"),
+            )
+            for r in cursor.fetchall():
+                rid = int(r["id"])
+                if rid not in seen_cand_ids:
+                    seen_cand_ids.add(rid)
+                    cand_rows.append(r)
+
+        if clean_data.get("date_taken") and int(clean_data.get("file_size") or 0) > 0:
+            dt_val = clean_data["date_taken"]
+            fsize = int(clean_data["file_size"])
+            is_raw_val = 1 if int(clean_data.get("is_raw") or 0) == 1 else 0
+            cursor.execute(
+                """
+                SELECT * FROM photos
+                WHERE file_size = ? AND COALESCE(is_raw, 0) = ?
+                  AND (date_taken = ? OR original_date_taken = ?)
+                ORDER BY COALESCE(is_unlinked, 0) ASC,
+                         (CASE WHEN rating != 0 OR is_favorite != 0 THEN 1 ELSE 0 END) DESC,
+                         id ASC
+                """,
+                (fsize, is_raw_val, dt_val, dt_val),
+            )
+            for r in cursor.fetchall():
+                rid = int(r["id"])
+                if rid not in seen_cand_ids:
+                    seen_cand_ids.add(rid)
+                    cand_rows.append(r)
+
+        new_ckey_hash = _extract_ckey_hash_suffix(ckey)
+        new_sub_str = str(clean_data.get("subsec_time") or "").strip()
+        for cand in cand_rows:
+            if not _is_same_photo_metadata(cand, clean_data):
+                continue
+            cand_ck = cand["content_key"]
+            cand_hash_emb = _extract_ckey_hash_suffix(cand_ck)
+            if cand_hash_emb and new_ckey_hash and cand_hash_emb != new_ckey_hash:
+                collision_detected = True
+                continue
+
+            is_on_new, cur_hash = _get_new_file_sample_hash()
+            if is_on_new and cur_hash:
+                if cand_hash_emb:
+                    if cand_hash_emb == cur_hash:
+                        target_photo = cand
+                        clean_data["content_key"] = cand_ck
+                        break
+                    collision_detected = True
+                    continue
+                cand_hash = _resolve_candidate_online_hash(cursor, cand)
+                if cand_hash:
+                    if cand_hash == cur_hash:
+                        target_photo = cand
+                        break
+                    # 同一秒・同一サイズの別画像（連写等）を検出: 既存側にもサンプルハッシュを刻印して衝突を確定分離
+                    cand_base = _strip_ckey_hash_suffix(cand_ck) or _compute_content_key(dict(cand))
+                    if cand_base and not str(cand_base).startswith("hash:"):
+                        cursor.execute(
+                            "UPDATE photos SET content_key = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                            (f"{cand_base}|h:{cand_hash}", int(cand["id"])),
+                        )
+                    collision_detected = True
+                    continue
+                # 既存候補の全リンクがオフラインの場合: サブ秒なしで連番だけが明確に異なる別コマは誤統合しない
+                cand_sub_str = str(cand["subsec_time"] or "").strip()
+                if not cand_sub_str and not new_sub_str and _has_distinct_camera_frame_numbers(cand["file_name"], fname):
+                    collision_detected = True
+                    continue
+
+            target_photo = cand
+            break
+
+        if not target_photo and collision_detected and new_file_hash and ckey and not str(ckey).startswith("hash:"):
+            clean_data["content_key"] = f"{_strip_ckey_hash_suffix(ckey)}|h:{new_file_hash}"
 
     if target_photo:
         pid = int(target_photo["id"])
@@ -794,6 +988,7 @@ def _upsert_single_photo_in_tx(
                     ELSE COALESCE(photos.lens_model, :lens_model)
                 END,
                 subsec_time = COALESCE(photos.subsec_time, :subsec_time),
+                burst_seq = COALESCE(photos.burst_seq, :burst_seq),
                 raw_format = COALESCE(photos.raw_format, :raw_format),
                 has_xmp = CASE WHEN COALESCE(:has_xmp, 0) = 1 OR COALESCE(photos.has_xmp, 0) = 1 THEN 1 ELSE 0 END,
                 latitude = COALESCE(photos.latitude, :latitude),
@@ -802,7 +997,11 @@ def _upsert_single_photo_in_tx(
                 country = COALESCE(photos.country, :country),
                 state = COALESCE(photos.state, :state),
                 city = COALESCE(photos.city, :city),
-                content_key = CASE WHEN :content_key LIKE 'hash:%' THEN :content_key ELSE COALESCE(photos.content_key, :content_key) END,
+                content_key = CASE
+                    WHEN :content_key LIKE 'hash:%' OR :content_key LIKE '%|h:%' THEN :content_key
+                    WHEN photos.content_key LIKE 'hash:%' OR photos.content_key LIKE '%|h:%' THEN photos.content_key
+                    ELSE COALESCE(photos.content_key, :content_key)
+                END,
                 is_unlinked = 0,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = :target_id
@@ -831,14 +1030,14 @@ def _upsert_single_photo_in_tx(
         INSERT INTO photos (
             file_path, file_name, directory_path, file_size, file_mtime,
             width, height, date_taken, year_month, camera_model, rating,
-            exposure_bias, shutter_speed, f_number, iso, focal_length, lens_model, subsec_time,
+            exposure_bias, shutter_speed, f_number, iso, focal_length, lens_model, subsec_time, burst_seq,
             is_raw, raw_format, paired_raw_path, volume_serial,
             latitude, longitude, gps_source, country, state, city,
             content_key, link_count, is_unlinked, has_xmp
         ) VALUES (
             :file_path, :file_name, :directory_path, :file_size, :file_mtime,
             :width, :height, :date_taken, :year_month, :camera_model, :rating,
-            :exposure_bias, :shutter_speed, :f_number, :iso, :focal_length, :lens_model, :subsec_time,
+            :exposure_bias, :shutter_speed, :f_number, :iso, :focal_length, :lens_model, :subsec_time, :burst_seq,
             :is_raw, :raw_format, :paired_raw_path, :volume_serial,
             :latitude, :longitude, :gps_source, :country, :state, :city,
             :content_key, 1, 0, COALESCE(:has_xmp, 0)
@@ -1038,7 +1237,7 @@ def get_photos(
         SELECT p.id, p.file_path, p.file_name, p.directory_path, p.file_size, p.file_mtime,
                p.width, p.height, p.date_taken, p.original_date_taken, p.year_month,
                p.camera_model, p.rating, p.exposure_bias, p.shutter_speed, p.f_number,
-               p.iso, p.focal_length, p.lens_model, p.subsec_time,
+               p.iso, p.focal_length, p.lens_model, p.subsec_time, p.burst_seq,
                p.stack_id, p.is_stack_primary, p.stack_type,
                p.is_raw, p.raw_format, p.paired_raw_path, p.volume_serial,
                p.latitude, p.longitude, p.gps_source, p.country, p.state, p.city,
@@ -1496,8 +1695,8 @@ def get_photos(
     shutter_fast_sql = f"CASE WHEN ({ss_sql}) IS NULL OR ({ss_sql}) <= 0 THEN 1 ELSE 0 END ASC, ({ss_sql}) ASC, p.date_taken DESC, p.id DESC"
     shutter_slow_sql = f"CASE WHEN ({ss_sql}) IS NULL OR ({ss_sql}) <= 0 THEN 1 ELSE 0 END ASC, ({ss_sql}) DESC, p.date_taken DESC, p.id DESC"
     valid_sorts = {
-        "date_taken DESC": "p.date_taken DESC, p.file_name ASC",
-        "date_taken ASC": "p.date_taken ASC, p.file_name ASC",
+        "date_taken DESC": "p.date_taken DESC, COALESCE(p.subsec_time, '') DESC, COALESCE(p.burst_seq, 0) DESC, p.file_name DESC",
+        "date_taken ASC": "p.date_taken ASC, COALESCE(p.subsec_time, '') ASC, COALESCE(p.burst_seq, 0) ASC, p.file_name ASC",
         "rating DESC": "p.rating DESC, p.date_taken DESC",
         "file_name ASC": "p.file_name ASC",
         "file_name DESC": "p.file_name DESC",
@@ -1514,7 +1713,10 @@ def get_photos(
         "shutter_speed ASC": shutter_fast_sql,
         "shutter_speed DESC": shutter_slow_sql,
     }
-    order_clause = valid_sorts.get(sort_by, "p.date_taken DESC, p.file_name ASC")
+    order_clause = valid_sorts.get(
+        sort_by,
+        "p.date_taken DESC, COALESCE(p.subsec_time, '') DESC, COALESCE(p.burst_seq, 0) DESC, p.file_name DESC",
+    )
     query += f" ORDER BY {order_clause}"
 
     if limit and limit > 0:
@@ -1726,11 +1928,11 @@ def get_photos(
                                is_stack_primary, stack_id, rating, is_raw, raw_format, paired_raw_path,
                                COALESCE(rotation, 0), COALESCE(fine_angle, 0.0),
                                COALESCE(brightness, 0), COALESCE(contrast, 0), COALESCE(saturation, 0),
-                               crop_x, crop_y, crop_w, crop_h
+                               crop_x, crop_y, crop_w, crop_h, burst_seq
                         FROM photos
                         WHERE stack_id IN ({','.join(['?']*len(sid_chunk))}) AND IFNULL(is_unlinked, 0) = 0
                           AND NOT (COALESCE(is_raw, 0) = 1 AND paired_raw_path IS NOT NULL AND paired_raw_path != '')
-                        ORDER BY date_taken ASC, subsec_time ASC, id ASC
+                        ORDER BY date_taken ASC, COALESCE(subsec_time, '') ASC, COALESCE(burst_seq, 0) ASC, file_name ASC, id ASC
                         """,
                         sid_chunk,
                     )
@@ -1740,6 +1942,7 @@ def get_photos(
                 stack_map: Dict[int, List[Dict[str, Any]]] = {}
                 for sid, s_rows in raw_stack_rows.items():
                     has_subsec = any(r[10] for r in s_rows)
+                    has_burst_seq = any((r[29] is not None and int(r[29]) > 0) for r in s_rows)
                     has_raw_fmt = any(r[18] for r in s_rows)
                     has_paired = any(r[19] for r in s_rows)
                     has_rot = any(r[20] for r in s_rows)
@@ -1769,6 +1972,8 @@ def get_photos(
                         }
                         if has_subsec:
                             sp["subsec_time"] = r[10]
+                        if has_burst_seq:
+                            sp["burst_seq"] = r[29]
                         if has_raw_fmt:
                             sp["raw_format"] = r[18]
                         if has_paired:
@@ -1817,7 +2022,7 @@ def _sync_stack_primary_by_rating(cursor, stack_ids: List[int]) -> None:
             SELECT id, file_name, rating, exposure_bias, stack_type, is_raw, paired_raw_path
             FROM photos
             WHERE stack_id = ? AND IFNULL(is_unlinked, 0) = 0
-            ORDER BY date_taken ASC, subsec_time ASC, id ASC
+            ORDER BY date_taken ASC, COALESCE(subsec_time, '') ASC, COALESCE(burst_seq, 0) ASC, file_name ASC, id ASC
             """,
             (sid,),
         )
@@ -2010,7 +2215,7 @@ def get_photo_by_id(photo_id: int) -> Optional[Dict[str, Any]]:
             cursor.execute(
                 """
                 SELECT id, file_name, file_path, directory_path, file_size, width, height,
-                       date_taken, subsec_time, exposure_bias, shutter_speed, f_number, camera_model,
+                       date_taken, subsec_time, burst_seq, exposure_bias, shutter_speed, f_number, camera_model,
                        is_stack_primary, stack_id, stack_type, rating, is_raw, raw_format, paired_raw_path,
                        COALESCE(rotation, 0) AS rotation, COALESCE(fine_angle, 0.0) AS fine_angle,
                        COALESCE(brightness, 0) AS brightness, COALESCE(contrast, 0) AS contrast, COALESCE(saturation, 0) AS saturation,
@@ -2018,7 +2223,7 @@ def get_photo_by_id(photo_id: int) -> Optional[Dict[str, Any]]:
                 FROM photos
                 WHERE stack_id = ? AND IFNULL(is_unlinked, 0) = 0
                   AND NOT (COALESCE(is_raw, 0) = 1 AND paired_raw_path IS NOT NULL AND paired_raw_path != '')
-                ORDER BY date_taken ASC, subsec_time ASC, id ASC
+                ORDER BY date_taken ASC, COALESCE(subsec_time, '') ASC, COALESCE(burst_seq, 0) ASC, file_name ASC, id ASC
                 """,
                 (photo["stack_id"],)
             )
@@ -3315,7 +3520,7 @@ def get_photo_brief(photo_id: int) -> Optional[Dict[str, Any]]:
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, file_name, file_path, volume_serial, file_size, file_mtime, date_taken, is_raw, paired_raw_path, rotation, fine_angle, crop_x, crop_y, crop_w, crop_h, crop_aspect, brightness, contrast, saturation, link_count, is_unlinked FROM photos WHERE id = ?",
+            "SELECT id, file_name, file_path, volume_serial, file_size, file_mtime, date_taken, subsec_time, burst_seq, content_key, is_raw, paired_raw_path, rotation, fine_angle, crop_x, crop_y, crop_w, crop_h, crop_aspect, brightness, contrast, saturation, link_count, is_unlinked FROM photos WHERE id = ?",
             (photo_id,),
         )
         row = cursor.fetchone()
@@ -3338,7 +3543,7 @@ def get_photos_brief_batch(photo_ids: List[int]) -> List[Dict[str, Any]]:
             chunk = photo_ids[i:i + 500]
             placeholders = ",".join(["?"] * len(chunk))
             cursor.execute(
-                f"SELECT id, file_name, file_path, volume_serial, file_size, file_mtime, date_taken, is_raw, width, height, camera_model, is_unlinked, rotation, fine_angle, crop_x, crop_y, crop_w, crop_h, crop_aspect, brightness, contrast, saturation FROM photos WHERE id IN ({placeholders})",
+                f"SELECT id, file_name, file_path, volume_serial, file_size, file_mtime, date_taken, subsec_time, burst_seq, content_key, is_raw, width, height, camera_model, is_unlinked, rotation, fine_angle, crop_x, crop_y, crop_w, crop_h, crop_aspect, brightness, contrast, saturation FROM photos WHERE id IN ({placeholders})",
                 chunk,
             )
             for r in cursor.fetchall():

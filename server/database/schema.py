@@ -237,6 +237,9 @@ def initialize_database(fast_boot: bool = False) -> None:
                         if "has_xmp" not in fb_cols:
                             cursor.execute("ALTER TABLE photos ADD COLUMN has_xmp INTEGER DEFAULT 0")
                             fb_dirty = True
+                        if "burst_seq" not in fb_cols:
+                            cursor.execute("ALTER TABLE photos ADD COLUMN burst_seq INTEGER")
+                            fb_dirty = True
                         cursor.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_photos_unlinked_date_fname'")
                         if not cursor.fetchone():
                             cursor.execute("UPDATE photos SET is_unlinked = 0 WHERE is_unlinked IS NULL")
@@ -305,6 +308,7 @@ def initialize_database(fast_boot: bool = False) -> None:
                 focal_length REAL,
                 lens_model TEXT,
                 subsec_time TEXT,
+                burst_seq INTEGER,
                 stack_id INTEGER,
                 is_stack_primary INTEGER DEFAULT 1,
                 stack_type TEXT,
@@ -358,6 +362,7 @@ def initialize_database(fast_boot: bool = False) -> None:
             ("focal_length", "REAL"),
             ("lens_model", "TEXT"),
             ("subsec_time", "TEXT"),
+            ("burst_seq", "INTEGER"),
             ("stack_id", "INTEGER"),
             ("is_stack_primary", "INTEGER DEFAULT 1"),
             ("stack_type", "TEXT"),
@@ -848,6 +853,7 @@ def _upgrade_legacy_schema_ddl(cursor, conn) -> bool:
                     focal_length REAL,
                     lens_model TEXT,
                     subsec_time TEXT,
+                    burst_seq INTEGER,
                     stack_id INTEGER,
                     is_stack_primary INTEGER DEFAULT 1,
                     stack_type TEXT,

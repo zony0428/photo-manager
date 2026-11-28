@@ -1756,14 +1756,23 @@
       }
     }
 
-    // ソート順
+    // ソート順（旧世代のローカルDBでも動作するよう burst_seq カラム有無を検査）
+    let hasBurstSeqCol = false;
+    try {
+      const cols = queryLocalDbObjects('PRAGMA table_info(photos)');
+      hasBurstSeqCol = Array.isArray(cols) && cols.some((c) => c && c.name === 'burst_seq');
+    } catch (_e) {
+      hasBurstSeqCol = false;
+    }
+    const burstDescPart = hasBurstSeqCol ? 'COALESCE(p.burst_seq, 0) DESC, ' : '';
+    const burstAscPart = hasBurstSeqCol ? 'COALESCE(p.burst_seq, 0) ASC, ' : '';
     const allowedSorts = {
-      'date_taken DESC': 'p.date_taken DESC, p.file_name ASC',
-      'date_taken ASC': 'p.date_taken ASC, p.file_name ASC',
+      'date_taken DESC': `p.date_taken DESC, COALESCE(p.subsec_time, '') DESC, ${burstDescPart}p.file_name DESC`,
+      'date_taken ASC': `p.date_taken ASC, COALESCE(p.subsec_time, '') ASC, ${burstAscPart}p.file_name ASC`,
       'rating DESC': 'p.rating DESC, p.date_taken DESC',
       'file_name ASC': 'p.file_name ASC',
     };
-    const orderClause = allowedSorts[mState.sortBy] || 'p.date_taken DESC, p.file_name ASC';
+    const orderClause = allowedSorts[mState.sortBy] || allowedSorts['date_taken DESC'];
     sql += ` ORDER BY ${orderClause}`;
 
     const rows = queryLocalDbObjects(sql, params);
@@ -1853,8 +1862,16 @@
     photo._tagsLoaded = true;
 
     if (photo.stack_id != null && Number(photo.stack_count || 1) > 1) {
+      let hasBurstSeqMemberCol = false;
+      try {
+        const cols = queryLocalDbObjects('PRAGMA table_info(photos)');
+        hasBurstSeqMemberCol = Array.isArray(cols) && cols.some((c) => c && c.name === 'burst_seq');
+      } catch (_e) {
+        hasBurstSeqMemberCol = false;
+      }
+      const memberBurstOrder = hasBurstSeqMemberCol ? 'COALESCE(burst_seq, 0) ASC, ' : '';
       const memberRows = queryLocalDbObjects(
-        `SELECT * FROM photos WHERE stack_id = ? AND IFNULL(is_unlinked, 0) = 0 AND ${SQL_NOT_PAIRED_RAW} ORDER BY date_taken ASC, subsec_time ASC, id ASC`,
+        `SELECT * FROM photos WHERE stack_id = ? AND IFNULL(is_unlinked, 0) = 0 AND ${SQL_NOT_PAIRED_RAW} ORDER BY date_taken ASC, COALESCE(subsec_time, '') ASC, ${memberBurstOrder}file_name ASC, id ASC`,
         [photo.stack_id]
       );
       for (const mr of memberRows) {

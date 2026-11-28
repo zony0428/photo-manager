@@ -1229,19 +1229,24 @@ async function executeScan(folderPath, recursive = true, cleanupOrphans = false,
     const cleanedInfo = cleaned > 0 ? ` / ${cleaned}枚 リンク整理` : '';
     const scanned = data.result ? (data.result.scanned || 0) : 0;
     const updated = data.result ? (data.result.added_or_updated || 0) : 0;
+    const burstRepaired = data.result ? (data.result.burst_repaired || 0) : 0;
+    const burstRepairedInfo = burstRepaired > 0 ? ` / ${burstRepaired}枚 誤統合修復` : '';
     const exiflessUpd = data.result ? (data.result.exifless_updated || 0) : 0;
     const exiflessMrg = data.result ? (data.result.exifless_merged || 0) : 0;
     const exiflessInfo = (exiflessUpd > 0 || exiflessMrg > 0)
       ? ` / Exifなし画像 ${exiflessUpd}枚識別更新・${exiflessMrg}件統合`
       : '';
+    const toastDuration = (exiflessUpd > 0 || exiflessMrg > 0 || burstRepaired > 0) ? 5500 : 3500;
     if (diffOnly) {
-      if (updated === 0 && cleaned > 0) {
-        showToast(`リフレッシュ完了: ${cleaned}枚のリンクを整理しました${exiflessInfo}`, 'success', 3500);
+      if (updated === 0 && cleaned > 0 && burstRepaired === 0) {
+        showToast(`リフレッシュ完了: ${cleaned}枚のリンクを整理しました${exiflessInfo}`, 'success', toastDuration);
+      } else if (updated === 0 && cleaned === 0 && burstRepaired > 0) {
+        showToast(`リフレッシュ完了: ${burstRepaired}枚の誤統合を分離修復しました${exiflessInfo}`, 'success', toastDuration);
       } else {
-        showToast(`リフレッシュ完了: ${updated}枚更新${cleanedInfo}${exiflessInfo}`, 'success', (exiflessUpd > 0 || exiflessMrg > 0) ? 5500 : 3500);
+        showToast(`リフレッシュ完了: ${updated}枚更新${burstRepairedInfo}${cleanedInfo}${exiflessInfo}`, 'success', toastDuration);
       }
     } else {
-      showToast(`スキャン完了: ${scanned}枚検出 (${updated}枚更新${cleanedInfo}${exiflessInfo})`, 'success', (exiflessUpd > 0 || exiflessMrg > 0) ? 5500 : 3500);
+      showToast(`スキャン完了: ${scanned}枚検出 (${updated}枚更新${burstRepairedInfo}${cleanedInfo}${exiflessInfo})`, 'success', toastDuration);
     }
 
     if (typeof refreshAll === 'function') {
@@ -2442,6 +2447,48 @@ function _ftInitDbMaintenanceModal() {
     if (e.target === modal) closeModal();
   });
 
+  // 連写誤統合の分離修復・スタック再構築ボタン
+  if (elements.dbMaintRepairBurstsBtn) {
+    elements.dbMaintRepairBurstsBtn.addEventListener('click', async () => {
+      const ok = await showConfirmModal({
+        title: '連写・同一サイズ誤統合の修復',
+        message: '同一秒・同一ファイルサイズにより誤統合された連写別コマをバイナリ照合で分離・復元し、連写スタックを再構築します。処理前にDBを自動バックアップします。実行しますか？',
+        confirmText: '修復を実行',
+        cancelText: 'キャンセル',
+      });
+      if (!ok) return;
+      elements.dbMaintRepairBurstsBtn.disabled = true;
+      const originalText = elements.dbMaintRepairBurstsBtn.textContent;
+      elements.dbMaintRepairBurstsBtn.textContent = '修復中...';
+      try {
+        const res = await fetch('/api/database/repair-bursts', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || '誤統合の修復に失敗しました');
+        const r = data.result || {};
+        const restored = Number(r.restored_photos || 0);
+        const seqFound = Number(r.burst_seq_found || 0);
+        const stacks = Number(r.stacks_rebuilt || 0);
+        const bkNote = r.backup_filename ? `（事前バックアップ: ${r.backup_filename}）` : '';
+        showToast(
+          `修復完了: 分離復元 ${restored} 枚 / 連写番号補完 ${seqFound} 枚 / スタック再構築 ${stacks} 組${bkNote}`,
+          'success'
+        );
+        await loadStats();
+        if (typeof refreshFolderTree === 'function') {
+          await refreshFolderTree(true);
+        }
+        if (typeof window.loadPhotos === 'function') {
+          await window.loadPhotos();
+        }
+      } catch (err) {
+        showToast(`修復エラー: ${err.message}`, 'error');
+      } finally {
+        elements.dbMaintRepairBurstsBtn.disabled = false;
+        elements.dbMaintRepairBurstsBtn.textContent = originalText;
+      }
+    });
+  }
+
   // 最適化（VACUUM）ボタン
   if (elements.dbMaintVacuumBtn) {
     elements.dbMaintVacuumBtn.addEventListener('click', async () => {
@@ -2473,7 +2520,11 @@ function _ftInitDbMaintenanceModal() {
         const res = await fetch('/api/database/backup', { method: 'POST' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'バックアップ作成に失敗しました');
-        showToast(`バックアップを作成しました (${data.filename || ''})`, 'success');
+        const bInfo = data.result || data;
+        const fname = bInfo.filename || data.filename || '';
+        const sizeFmt = bInfo.size_formatted || data.size_formatted || '';
+        const sizeNote = sizeFmt ? ` (${sizeFmt})` : '';
+        showToast(`バックアップを作成しました: ${fname}${sizeNote}`, 'success');
         await loadStats();
       } catch (err) {
         showToast(`バックアップエラー: ${err.message}`, 'error');

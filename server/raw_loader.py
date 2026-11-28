@@ -719,6 +719,7 @@ def extract_raw_metadata(file_path: Path) -> Dict[str, Any]:
     focal_length = None
     lens_model = None
     subsec_time = None
+    burst_seq: Optional[int] = None
     latitude = None
     longitude = None
 
@@ -903,6 +904,13 @@ def extract_raw_metadata(file_path: Path) -> Dict[str, Any]:
     if not is_valid_lens_name(lens_model):
         lens_model = extract_fallback_lens_model(file_path)
 
+    # 標準サブ秒が無い場合のみ MakerNote から連写シーケンス番号を抽出
+    if subsec_time:
+        burst_seq = 0
+    else:
+        from .makernote_seq import extract_makernote_burst_seq
+        burst_seq = extract_makernote_burst_seq(file_path, exif=exif, exif_ifd=exif_ifd)
+
     # Exif日時が取れなかった場合、ファイル名から抽出を試みる
     if not date_taken or date_taken == fallback_dt.strftime("%Y-%m-%d %H:%M:%S"):
         try:
@@ -947,6 +955,7 @@ def extract_raw_metadata(file_path: Path) -> Dict[str, Any]:
         "focal_length": focal_length,
         "lens_model": lens_model if is_valid_lens_name(lens_model) else "",
         "subsec_time": subsec_time,
+        "burst_seq": burst_seq,
         "is_raw": 1,
         "raw_format": file_path.suffix.lower(),
         "has_exif_date": has_exif_date,

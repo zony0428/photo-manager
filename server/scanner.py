@@ -1073,6 +1073,9 @@ def extract_metadata(file_path: Path) -> Dict[str, Any]:
     focal_length = None
     lens_model = None
     subsec_time = None
+    burst_seq: int = 0
+    exif = None
+    exif_ifd: Dict[int, Any] = {}
     latitude = None
     longitude = None
 
@@ -1194,6 +1197,13 @@ def extract_metadata(file_path: Path) -> Dict[str, Any]:
     if not is_valid_lens_name(lens_model):
         lens_model = extract_fallback_lens_model(file_path)
 
+    # 標準サブ秒が無い場合のみ MakerNote から連写シーケンス番号を抽出（Exif/MakerNoteなしではファイル再openゼロ）
+    if subsec_time:
+        burst_seq = 0
+    else:
+        from .makernote_seq import extract_makernote_burst_seq
+        burst_seq = extract_makernote_burst_seq(file_path, exif=exif, exif_ifd=exif_ifd)
+
     # Exifから日時が得られなかった、またはファイル更新日時のフォールバックになっている場合、
     # ファイル名から撮影日時を高精度に抽出する（スマホ撮影画像の確実な復元）
     if not date_taken or date_taken == fallback_dt.strftime("%Y-%m-%d %H:%M:%S"):
@@ -1238,6 +1248,7 @@ def extract_metadata(file_path: Path) -> Dict[str, Any]:
         "focal_length": focal_length,
         "lens_model": lens_model,
         "subsec_time": subsec_time,
+        "burst_seq": burst_seq,
         "is_raw": 0,
         "raw_format": None,
         "volume_serial": None,
@@ -1464,6 +1475,8 @@ def ensure_thumbnail(photo_id: int, file_path_str: str, max_size: int = 360, all
             file_size=photo_meta["file_size"],
             date_taken=photo_meta["date_taken"],
             exclude_photo_id=photo_id,
+            content_key=photo_meta.get("content_key"),
+            subsec_time=photo_meta.get("subsec_time"),
         )
         if dup_thumb:
             file_hash = compute_thumbnail_hash(strip_vsn_prefix(str(file_path_str)))
@@ -1616,6 +1629,13 @@ def smart_sync_photo(meta: Dict[str, Any], existing_record: Optional[Any] = None
         date_taken=meta.get("date_taken"),
         camera_model=meta.get("camera_model"),
         file_name=meta.get("file_name"),
+        file_path=meta.get("file_path"),
+        volume_serial=vol_serial,
+        subsec_time=meta.get("subsec_time"),
+        burst_seq=meta.get("burst_seq"),
+        shutter_speed=meta.get("shutter_speed"),
+        exposure_bias=meta.get("exposure_bias"),
+        content_key=meta.get("content_key"),
     )
     if dup:
         if dup.get("rating") and not meta.get("rating"):
@@ -2033,6 +2053,41 @@ def scan_directory(
         except Exception as bf_err:
             print(f"[WARN] レンズ情報の補完処理で警告: {bf_err}")
 
+        # 同一秒・32KBパディング等で誤統合されていた既存リンクの分離復元 ＆ burst_seq 補完
+        burst_repaired_cnt = 0
+        burst_seq_found_cnt = 0
+        legacy_burst_dirs: List[str] = []
+        try:
+            from .database.burst_repair import (
+                backfill_missing_burst_seq,
+                find_legacy_invalid_burst_dirs,
+                repair_mismerged_burst_links,
+            )
+            br_res = repair_mismerged_burst_links(
+                directory_path=os.path.abspath(target_dir_str),
+                recursive=recursive,
+                create_backup=False,
+            )
+            burst_repaired_cnt = int(br_res.get("restored_photos") or 0)
+            for ad in br_res.get("affected_dirs") or []:
+                dirty_dirs.add(ad)
+            bf_seq_res = backfill_missing_burst_seq(
+                directory_path=os.path.abspath(target_dir_str),
+                recursive=recursive,
+                skip_cloud_placeholders=False,
+            )
+            burst_seq_found_cnt = int(bf_seq_res.get("seq_found") or 0)
+            for ad in bf_seq_res.get("affected_dirs") or []:
+                dirty_dirs.add(ad)
+            legacy_burst_dirs = find_legacy_invalid_burst_dirs(
+                directory_path=os.path.abspath(target_dir_str),
+                recursive=recursive,
+            )
+            for ld in legacy_burst_dirs:
+                dirty_dirs.add(ld)
+        except Exception as br_err:
+            print(f"[WARN] 連写誤統合修復・連写番号補完で警告: {br_err}")
+
         cleaned_count = 0
         if cleanup_orphans:
             cleaned_count = cleanup_missing_photos_in_folder(
@@ -2050,6 +2105,9 @@ def scan_directory(
             or total_relinked > 0
             or cleaned_count > 0
             or exifless_merged > 0
+            or burst_repaired_cnt > 0
+            or burst_seq_found_cnt > 0
+            or bool(legacy_burst_dirs)
         )
 
         # 3. 変更が発生した場合のみ、変更のあったディレクトリに絞ってブラケット・連写スタックを再計算
@@ -2107,6 +2165,8 @@ def scan_directory(
             "added_or_updated": total_added + total_updated + total_relinked,
             "exifless_updated": exifless_updated,
             "exifless_merged": exifless_merged,
+            "burst_repaired": burst_repaired_cnt,
+            "burst_seq_found": burst_seq_found_cnt,
         }
         # Lv.2 フルロック有効時、スキャン対象が Loome 配下なら未保護ファイルをカプセル化保護する
         try:
@@ -2130,8 +2190,8 @@ def scan_directory(
 
         scan_tracker.finish(result)
 
-        # 追加・更新があった場合のみ未生成のサムネイルをバックグラウンドで事前キャッシュ
-        if total_added > 0 or total_updated > 0 or total_relinked > 0:
+        # 追加・更新・誤統合修復があった場合のみ未生成のサムネイルをバックグラウンドで事前キャッシュ
+        if total_added > 0 or total_updated > 0 or total_relinked > 0 or burst_repaired_cnt > 0:
             def _bg_preload():
                 try:
                     from .preload_thumbnails import preload_all_thumbnails

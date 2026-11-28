@@ -154,7 +154,7 @@ def recalculate_stacks_for_directories(
             cursor.execute(
                 """
                 SELECT p.id, pl.id AS link_id, pl.file_name, pl.file_path, p.file_size,
-                       p.date_taken, p.subsec_time, p.exposure_bias,
+                       p.date_taken, p.subsec_time, p.burst_seq, p.content_key, p.exposure_bias,
                        p.f_number, p.focal_length, p.shutter_speed, p.camera_model,
                        p.stack_id, p.is_stack_primary, p.stack_type, p.rating,
                        p.latitude, p.longitude, p.gps_source, p.country, p.state, p.city,
@@ -165,7 +165,7 @@ def recalculate_stacks_for_directories(
                 WHERE pl.directory_path = ? COLLATE NOCASE AND IFNULL(p.is_unlinked, 0) = 0
                 UNION ALL
                 SELECT p.id, NULL AS link_id, p.file_name, p.file_path, p.file_size,
-                       p.date_taken, p.subsec_time, p.exposure_bias,
+                       p.date_taken, p.subsec_time, p.burst_seq, p.content_key, p.exposure_bias,
                        p.f_number, p.focal_length, p.shutter_speed, p.camera_model,
                        p.stack_id, p.is_stack_primary, p.stack_type, p.rating,
                        p.latitude, p.longitude, p.gps_source, p.country, p.state, p.city,
@@ -177,7 +177,7 @@ def recalculate_stacks_for_directories(
                       SELECT 1 FROM photo_links pl2
                       WHERE pl2.photo_id = p.id AND pl2.directory_path = ? COLLATE NOCASE
                   )
-                ORDER BY date_taken ASC, subsec_time ASC, file_name ASC
+                ORDER BY date_taken ASC, subsec_time ASC, burst_seq ASC, file_name ASC
                 """,
                 (d, d, d),
             )
@@ -324,7 +324,7 @@ def recalculate_stacks_for_directories(
                         rep["has_pair"] = False
                         representative_list.append(rep)
 
-                # 代表アイテムを時系列順にソート（同一秒内ではオリジナルを先、thmod_ 加工派生を後に配置）
+                # 代表アイテムを時系列順にソート（同一秒内では subsec_time → 連写番号重複なき burst_seq → thmod_ 派生フラグ → ファイル名順）
                 representative_list.sort(
                     key=lambda p: (
                         p.get("date_taken") or "",
@@ -333,6 +333,30 @@ def recalculate_stacks_for_directories(
                         p["file_name"],
                     )
                 )
+                # 同一 (date_taken, subsec_time='') バケット内で全非 thmod_ コマが一意な burst_seq > 0 を持つ場合は burst_seq 昇順を優先
+                reordered_reps: List[Dict[str, Any]] = []
+                idx_r = 0
+                n_rep = len(representative_list)
+                while idx_r < n_rep:
+                    b_dt = representative_list[idx_r].get("date_taken") or ""
+                    b_sub = representative_list[idx_r].get("subsec_time") or ""
+                    end_r = idx_r + 1
+                    while end_r < n_rep and (representative_list[end_r].get("date_taken") or "") == b_dt and (representative_list[end_r].get("subsec_time") or "") == b_sub:
+                        end_r += 1
+                    bucket = representative_list[idx_r:end_r]
+                    if len(bucket) > 1 and not b_sub:
+                        non_thmod_seqs = [int(x.get("burst_seq") or 0) for x in bucket if not _is_thmod_derivative(x.get("file_name"))]
+                        if non_thmod_seqs and all(s > 0 for s in non_thmod_seqs) and len(set(non_thmod_seqs)) == len(non_thmod_seqs):
+                            bucket.sort(
+                                key=lambda p: (
+                                    int(p.get("burst_seq") or 0),
+                                    1 if _is_thmod_derivative(p.get("file_name")) else 0,
+                                    p["file_name"],
+                                )
+                            )
+                    reordered_reps.extend(bucket)
+                    idx_r = end_r
+                representative_list = reordered_reps
 
                 # datetime.strptime の結果を事前に1回だけ計算してキャッシュ
                 for p in representative_list:
@@ -399,10 +423,30 @@ def recalculate_stacks_for_directories(
                             # （ファイルコピー等で更新日時が一致しただけの大量ファイル事故）は連写化を阻止
                             if time_diff == 0.0 and not has_first_exif:
                                 break
-                            # 安全弁3: 同一秒かつファイルサイズが完全一致する場合は同一写真の複製（重複コピー）のため
-                            # 連写化を阻止し、第3パスの重複スタック（duplicate）に正しく委ねる
-                            if time_diff == 0.0 and curr.get("file_size") and curr.get("file_size") == prev.get("file_size"):
+                            # 安全弁3: 同一秒かつ content_key が完全一致する場合は同一写真の複製（重複コピー）のため
+                            # 連写化を阻止し、第3パスの重複スタック（duplicate）に正しく委ねる（32KB境界同サイズ別コマは遮断しない）
+                            prev_ck = str(prev.get("content_key") or "").strip()
+                            curr_ck = str(curr.get("content_key") or "").strip()
+                            if time_diff == 0.0 and prev_ck and curr_ck and prev_ck == curr_ck:
                                 break
+
+                            # 連写スタック判定の3段階優先ルール（第3優先=時刻と番号なし時は burst スタック化しない）
+                            if not is_curr_thmod:
+                                prev_sub = str(prev.get("subsec_time") or "").strip()
+                                curr_sub = str(curr.get("subsec_time") or "").strip()
+                                prev_seq = int(prev.get("burst_seq") or 0)
+                                curr_seq = int(curr.get("burst_seq") or 0)
+                                if prev_sub and curr_sub:
+                                    # 第1優先: 標準EXIF SubSecTimeOriginal が両方揃っている
+                                    pass
+                                elif (not prev_sub and not curr_sub) and (prev_seq > 0 and curr_seq > 0):
+                                    # 第2優先: 平文MakerNote連写シーケンスが単調増加している場合のみ連結
+                                    if curr_seq <= prev_seq:
+                                        break
+                                else:
+                                    # 第3優先: サブ秒も MakerNote 連写番号も欠落している場合は burst スタック化しない
+                                    break
+
                             group.append(curr)
                             j += 1
                             continue
@@ -979,11 +1023,12 @@ def pair_cross_folder_raw_jpeg(cursor: Any) -> int:
 
 def recalculate_duplicate_stacks() -> int:
     """
-    ライブラリ全体の重複写真（同一撮影日時 ＋ 同一ファイルサイズ）を検索し、
+    ライブラリ全体の重複写真（同一 content_key でハッシュまたはサブ秒一致が保証された組）を検索し、
     品質スコア（Quality Score）が最高の写真を代表（is_stack_primary = 1）とし、
     同一グループの写真を stack_type = 'duplicate' としてスタック化する。
 
     ※既存の連写バースト・露出ブラケット（burst, bracket）は優先して保護する。
+    ※サブ秒もサンプルハッシュも無い同一秒・同一32KBサイズだけの別コマ群は誤統合しない。
     戻り値: 作成・維持された重複スタック数
     """
     from .duplicates import compute_photo_quality_score
@@ -991,13 +1036,19 @@ def recalculate_duplicate_stacks() -> int:
     with get_connection() as conn:
         cursor = conn.cursor()
 
-        # 1. 撮影日時とファイルサイズが同一で2件以上存在するグループを抽出
+        # 1. content_key が一致しハッシュまたは subsec_time で同一性が裏付けられたグループを抽出
         cursor.execute(
             """
-            SELECT date_taken, file_size, COUNT(*) as cnt
+            SELECT content_key, COUNT(*) as cnt
             FROM photos
-            WHERE date_taken IS NOT NULL AND date_taken != '' AND file_size > 0 AND IFNULL(is_unlinked, 0) = 0
-            GROUP BY date_taken, file_size
+            WHERE content_key IS NOT NULL AND content_key != ''
+              AND (
+                  content_key LIKE 'hash:%'
+                  OR content_key LIKE '%|h:%'
+                  OR (subsec_time IS NOT NULL AND subsec_time != '')
+              )
+              AND IFNULL(is_unlinked, 0) = 0
+            GROUP BY content_key
             HAVING cnt > 1
             """
         )
@@ -1013,8 +1064,7 @@ def recalculate_duplicate_stacks() -> int:
         dup_stacks_created = 0
 
         for g in dup_groups:
-            dt = g["date_taken"]
-            sz = g["file_size"]
+            ckey_val = g["content_key"]
 
             cursor.execute(
                 """
@@ -1023,10 +1073,10 @@ def recalculate_duplicate_stacks() -> int:
                        exposure_bias, latitude, longitude, is_raw, rating,
                        stack_id, is_stack_primary, stack_type
                 FROM photos
-                WHERE date_taken = ? AND file_size = ? AND IFNULL(is_unlinked, 0) = 0
+                WHERE content_key = ? AND IFNULL(is_unlinked, 0) = 0
                 ORDER BY id ASC
                 """,
-                (dt, sz),
+                (ckey_val,),
             )
             members = [dict(r) for r in cursor.fetchall()]
 
@@ -1111,49 +1161,49 @@ def set_stack_primary(photo_id: int) -> bool:
 
 def get_stack_detail(stack_id: int) -> Optional[Dict[str, Any]]:
     """指定された stack_id に属する全メンバー写真のフル属性（EXIF・タグ・調整値・状態）を取得する"""
-    conn = get_connection()
-    rows = conn.execute(
-        """
-        SELECT p.id, p.file_path, p.file_name, p.directory_path, p.file_size, p.file_mtime,
-               p.width, p.height, p.date_taken, p.original_date_taken, p.year_month, p.camera_model,
-               p.exposure_bias, p.shutter_speed, p.f_number, p.iso, p.focal_length,
-               p.lens_model, p.subsec_time, p.latitude, p.longitude, p.gps_source,
-               p.country, p.state, p.city, p.stack_id, p.is_stack_primary, p.stack_type,
-               p.rating, p.is_raw, p.raw_format, p.paired_raw_path, p.volume_serial,
-               p.rotation, p.fine_angle, p.crop_x, p.crop_y, p.crop_w, p.crop_h,
-               p.crop_aspect, p.brightness, p.contrast, p.saturation,
-               p.is_unlinked, COALESCE(p.has_xmp, 0) AS has_xmp,
-               v.volume_label, COALESCE(v.custom_name, '') AS volume_custom_name,
-               v.drive_letter AS volume_drive
-        FROM photos p
-        LEFT JOIN volumes v ON p.volume_serial = v.volume_serial AND COALESCE(p.is_unlinked, 0) = 0
-        WHERE p.stack_id = ?
-          AND IFNULL(p.is_unlinked, 0) = 0
-          AND NOT (COALESCE(p.is_raw, 0) = 1 AND p.paired_raw_path IS NOT NULL AND p.paired_raw_path != '')
-        ORDER BY p.date_taken ASC, p.subsec_time ASC, p.exposure_bias ASC, p.file_name ASC
-        """,
-        (int(stack_id),),
-    ).fetchall()
-    if not rows:
-        return None
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT p.id, p.file_path, p.file_name, p.directory_path, p.file_size, p.file_mtime,
+                   p.width, p.height, p.date_taken, p.original_date_taken, p.year_month, p.camera_model,
+                   p.exposure_bias, p.shutter_speed, p.f_number, p.iso, p.focal_length,
+                   p.lens_model, p.subsec_time, p.burst_seq, p.latitude, p.longitude, p.gps_source,
+                   p.country, p.state, p.city, p.stack_id, p.is_stack_primary, p.stack_type,
+                   p.rating, p.is_raw, p.raw_format, p.paired_raw_path, p.volume_serial,
+                   p.rotation, p.fine_angle, p.crop_x, p.crop_y, p.crop_w, p.crop_h,
+                   p.crop_aspect, p.brightness, p.contrast, p.saturation,
+                   p.is_unlinked, COALESCE(p.has_xmp, 0) AS has_xmp,
+                   v.volume_label, COALESCE(v.custom_name, '') AS volume_custom_name,
+                   v.drive_letter AS volume_drive
+            FROM photos p
+            LEFT JOIN volumes v ON p.volume_serial = v.volume_serial AND COALESCE(p.is_unlinked, 0) = 0
+            WHERE p.stack_id = ?
+              AND IFNULL(p.is_unlinked, 0) = 0
+              AND NOT (COALESCE(p.is_raw, 0) = 1 AND p.paired_raw_path IS NOT NULL AND p.paired_raw_path != '')
+            ORDER BY p.date_taken ASC, COALESCE(p.subsec_time, '') ASC, COALESCE(p.burst_seq, 0) ASC, p.exposure_bias ASC, p.file_name ASC, p.id ASC
+            """,
+            (int(stack_id),),
+        ).fetchall()
+        if not rows:
+            return None
 
-    members = [dict(r) for r in rows]
-    photo_ids = [int(m["id"]) for m in members]
-    ph = ",".join("?" * len(photo_ids))
+        members = [dict(r) for r in rows]
+        photo_ids = [int(m["id"]) for m in members]
+        ph = ",".join("?" * len(photo_ids))
 
-    tags_map: Dict[int, List[str]] = {}
-    tag_details_map: Dict[int, List[Dict[str, Any]]] = {}
-    for tr in conn.execute(
-        f"SELECT photo_id, tag, source, confidence FROM photo_tags WHERE photo_id IN ({ph}) ORDER BY confidence DESC",
-        photo_ids,
-    ).fetchall():
-        pid_t = int(tr["photo_id"])
-        tags_map.setdefault(pid_t, []).append(tr["tag"])
-        tag_details_map.setdefault(pid_t, []).append({
-            "tag": tr["tag"],
-            "source": tr["source"] or "manual",
-            "confidence": tr["confidence"] if tr["confidence"] is not None else 1.0,
-        })
+        tags_map: Dict[int, List[str]] = {}
+        tag_details_map: Dict[int, List[Dict[str, Any]]] = {}
+        for tr in conn.execute(
+            f"SELECT photo_id, tag, source, confidence FROM photo_tags WHERE photo_id IN ({ph}) ORDER BY confidence DESC",
+            photo_ids,
+        ).fetchall():
+            pid_t = int(tr["photo_id"])
+            tags_map.setdefault(pid_t, []).append(tr["tag"])
+            tag_details_map.setdefault(pid_t, []).append({
+                "tag": tr["tag"],
+                "source": tr["source"] or "manual",
+                "confidence": tr["confidence"] if tr["confidence"] is not None else 1.0,
+            })
 
     from ..scanner import resolve_drive_online_path
     from ..storage_manager import is_path_in_storage

@@ -250,6 +250,67 @@ class TestBackupAndUpdaterSuite(unittest.TestCase):
         ver_pos = index_html.index('id="appVersion"')
         self.assertLess(badge_pos, ver_pos)
 
+    def test_backup_database_coexists_with_open_connections_deletes_wal_and_isolates_prefix(self) -> None:
+        """稼働中の接続を破壊せず、WAL解除済みの完全なバックアップを生成し、プレフィックス分離およびAPI互換が動作すること"""
+        import sqlite3
+        from fastapi.testclient import TestClient
+        from server import app as app_mod, security as sec_mod
+        from server.security import set_instance_file_for_test
+
+        with db_pkg_mod.get_connection() as active_conn:
+            # 1. 別接続・稼働中トランザクション（未コミット書き込みではない参照接続）が開いた状態でバックアップ実行
+            row_before = active_conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+            self.assertEqual(row_before, 1)
+
+            with patch("server.security.get_security_status", return_value={}):
+                # 先にマイグレーション用プレフィックスで作成 -> library_backup_* には混入しないこと
+                mig_res = db_stats_mod.backup_database(max_backups=2, prefix="library_pre_burst_repair")
+                self.assertEqual(mig_res["prefix"], "library_pre_burst_repair")
+                self.assertTrue((self.backup_dir / mig_res["filename"]).is_file())
+                self.assertEqual(db_stats_mod.get_backup_info()["count"], 0)
+
+                # 通常バックアップ作成（同じ1秒内で複数作成し _1 サフィックスの解析も検証）
+                res1 = db_stats_mod.backup_database(max_backups=5)
+                res2 = db_stats_mod.backup_database(max_backups=5)
+
+            # 既存の active_conn が閉じられておらず引き続きクエリ可能であること
+            row_after = active_conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+            self.assertEqual(row_after, 1)
+
+        # 生成されたバックアップは journal_mode = delete かつサイドカー（-wal / -shm）を残さないこと
+        bk_file = self.backup_dir / res2["filename"]
+        self.assertTrue(bk_file.is_file())
+        self.assertFalse((self.backup_dir / (res2["filename"] + "-wal")).exists())
+        self.assertFalse((self.backup_dir / (res2["filename"] + "-shm")).exists())
+        chk_conn = sqlite3.connect(str(bk_file))
+        try:
+            jm = chk_conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+            bk_cnt = chk_conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+            self.assertEqual(jm, "delete")
+            self.assertEqual(bk_cnt, 1)
+        finally:
+            chk_conn.close()
+
+        # _1 サフィックス付きのバックアップファイル名も正規表現で日時解析されること
+        info_after = db_stats_mod.get_backup_info()
+        self.assertEqual(info_after["count"], 2)
+        self.assertEqual(info_after["days_since_last_backup"], 0)
+
+        # POST /api/database/backup がトップレベル filename と result.filename の両方を返すこと
+        set_instance_file_for_test(self.tmp_root / ".tetheract_inst_bk")
+        try:
+            with patch("server.app.is_app_locked", return_value=False), \
+                 patch("server.security.get_security_status", return_value={}):
+                tc = TestClient(app_mod.app, base_url="http://127.0.0.1:8088")
+                resp = tc.post("/api/database/backup")
+                tc.close()
+            self.assertEqual(resp.status_code, 200)
+            payload = resp.json()
+            self.assertTrue(payload.get("filename"))
+            self.assertEqual(payload.get("filename"), payload.get("result", {}).get("filename"))
+        finally:
+            set_instance_file_for_test(None)
+
 
 if __name__ == "__main__":
     unittest.main()
