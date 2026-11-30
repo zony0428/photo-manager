@@ -614,6 +614,7 @@ def get_duplicates_for_photo(photo_id: int) -> List[Dict[str, Any]]:
             vol_ser = lk.get("volume_serial") or None
             clean_fp = strip_vsn_prefix(fp)
             r["link_id"] = lk["id"]
+            r["is_primary"] = int(lk.get("is_primary") or 0)
             r["file_path"] = clean_fp
             r["directory_path"] = lk.get("directory_path") or base_photo.get("directory_path")
             r["file_name"] = lk.get("file_name") or base_photo.get("file_name")
@@ -640,6 +641,23 @@ def get_duplicates_for_photo(photo_id: int) -> List[Dict[str, Any]]:
             rows.append(r)
 
         return rows
+
+
+def get_photo_link_by_id(photo_id: int, link_id: int) -> Optional[Dict[str, Any]]:
+    """指定された写真に属する単一の所在リンク (photo_links) を検証付きで取得する"""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, photo_id, volume_serial, rel_path, rel_dir,
+                   file_path, directory_path, file_name, file_mtime, is_primary
+            FROM photo_links
+            WHERE id = ? AND photo_id = ?
+            """,
+            (link_id, photo_id),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
 
 
 def get_duplicate_photo_ids() -> List[int]:

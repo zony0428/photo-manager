@@ -265,6 +265,9 @@ class StorageMovePhotosRequest(BaseModel):
 class StorageRenamePhotoRequest(BaseModel):
     photo_id: int
     new_name: str
+    link_id: Optional[int] = None
+    folder_path: Optional[str] = None
+    volume_serial: Optional[str] = None
 
 
 class StorageBatchRenamePhotosRequest(BaseModel):
@@ -272,6 +275,8 @@ class StorageBatchRenamePhotosRequest(BaseModel):
     naming_rule: str = "date_seq"
     custom_prefix: Optional[str] = "Photo"
     start_number: int = 1
+    folder_path: Optional[str] = None
+    volume_serial: Optional[str] = None
 
 
 class StorageExportFolderRequest(BaseModel):
@@ -385,7 +390,13 @@ def api_move_photos_in_storage(req: StorageMovePhotosRequest):
 def api_rename_photo_in_storage(req: StorageRenamePhotoRequest):
     """storage 内の単一写真のファイル名を変更する"""
     try:
-        res = rename_photo_in_storage(req.photo_id, req.new_name)
+        res = rename_photo_in_storage(
+            req.photo_id,
+            req.new_name,
+            link_id=req.link_id,
+            folder_path=req.folder_path,
+            volume_serial=req.volume_serial,
+        )
         clear_folders_fs_cache()
         invalidate_loome_roots_cache()
         clear_api_photos_cache()
@@ -405,6 +416,8 @@ def api_batch_rename_photos_in_storage(req: StorageBatchRenamePhotosRequest):
             naming_rule=req.naming_rule,
             custom_prefix=req.custom_prefix or "Photo",
             start_number=req.start_number,
+            folder_path=req.folder_path,
+            volume_serial=req.volume_serial,
         )
         clear_folders_fs_cache()
         invalidate_loome_roots_cache()

@@ -13,6 +13,9 @@ const storageState = {
   storageRoots: [],          // 有効な全 Loome ルートパス配列（本体＋接続中外部ドライブ）
   folders: [],               // Loome 内のフォルダ階層リスト
   renamePhotoIds: [],        // リネーム対象の photo_id 配列
+  renameLinkId: null,        // 単一リネーム対象の photo_links.id（指定時はピンポイント更新）
+  renameFolderPath: null,    // リネーム時のフォルダフィルタスコープ
+  renameVolumeSerial: null,  // リネーム時のボリュームシリアルスコープ
   renameMode: 'single',      // 'single' | 'batch'
   singlePhotoExt: '',        // 単一リネーム時の拡張子（例: '.JPG'）
   folderModalMode: 'create', // 'create' | 'rename'
@@ -45,10 +48,34 @@ function isStoragePath(path) {
 window.isStoragePath = isStoragePath;
 
 /**
+ * 現在適用中のフォルダフィルタ（folder_exclude は除外）のコンテキストを返す
+ */
+function getActiveFolderFilterContext() {
+  if (typeof state === 'undefined' || !state.currentFilter) return null;
+  if (state.currentFilter.type === 'folder' && state.currentFilter.value) {
+    return {
+      folderPath: state.currentFilter.value,
+      volumeSerial: state.currentFilter.volumeSerial || null,
+    };
+  }
+  return null;
+}
+window.getActiveFolderFilterContext = getActiveFolderFilterContext;
+
+/**
  * 写真オブジェクトが Loome 内の写真かどうかを判定する
+ * （案A: フォルダフィルタ中は現在のフォルダ配下リンク自身が Loome 内かのみで判定する）
  */
 function isPhotoInStorage(photo) {
   if (!photo) return false;
+  const folderCtx = getActiveFolderFilterContext();
+  if (folderCtx) {
+    if (!isStoragePath(folderCtx.folderPath)) {
+      return false;
+    }
+    const ctxPath = photo.file_path || photo.directory_path || folderCtx.folderPath;
+    return isStoragePath(ctxPath);
+  }
   if (photo.is_storage === true) return true;
   const filePath = photo.file_path || photo.directory_path || '';
   return isStoragePath(filePath);
@@ -1106,7 +1133,12 @@ function openStorageRenameModal(explicitPhotoIds = null) {
     return;
   }
 
+  const folderCtx = getActiveFolderFilterContext();
   storageState.renamePhotoIds = targetIds;
+  storageState.renameFolderPath = folderCtx ? folderCtx.folderPath : null;
+  storageState.renameVolumeSerial = folderCtx ? folderCtx.volumeSerial : null;
+  storageState.renameLinkId = null;
+
   const modal = document.getElementById('storageRenameModal');
   const singleSection = document.getElementById('storageRenameSingleSection');
   const batchSection = document.getElementById('storageRenameBatchSection');
@@ -1120,9 +1152,16 @@ function openStorageRenameModal(explicitPhotoIds = null) {
     const photo = typeof findPhotoByIdAnywhere === 'function'
       ? findPhotoByIdAnywhere(targetIds[0])
       : (state.photos || []).find(p => p.id === targetIds[0]);
+    const activeLinkId = photo?.matched_link_id
+      || (Array.isArray(photo?.duplicates) && photo.duplicates[0]?.link_id)
+      || null;
+    storageState.renameLinkId = activeLinkId ? Number(activeLinkId) : null;
+
     const currentFilename = photo?.file_name || photo?.filename || (photo?.file_path ? photo.file_path.split(/[\\/]/).pop() : '');
     const { stem, ext } = _splitFilenameExt(currentFilename);
     storageState.singlePhotoExt = ext;
+    const rawFileDir = photo?.file_path ? photo.file_path.replace(/[\\/][^\\/]+$/, '') : '';
+    const targetDirLabel = photo?.directory_path || rawFileDir || storageState.renameFolderPath || '';
 
     if (!modal) {
       // フォールバック: prompt
@@ -1134,7 +1173,11 @@ function openStorageRenameModal(explicitPhotoIds = null) {
     }
 
     if (titleEl) titleEl.textContent = 'ファイル名を変更';
-    if (subtitleEl) subtitleEl.textContent = 'Loome 内の写真ファイル名を変更します（Enter で確定）';
+    if (subtitleEl) {
+      subtitleEl.textContent = targetDirLabel
+        ? `対象フォルダ: ${targetDirLabel}（Enter で確定）`
+        : 'Loome 内の写真ファイル名を変更します（Enter で確定）';
+    }
     if (singleSection) singleSection.style.display = 'block';
     if (batchSection) batchSection.style.display = 'none';
     if (submitBtn) submitBtn.textContent = '変更を保存 (Enter)';
@@ -1170,7 +1213,11 @@ function openStorageRenameModal(explicitPhotoIds = null) {
     }
 
     if (titleEl) titleEl.textContent = `一括連番リネーム（${targetIds.length}枚）`;
-    if (subtitleEl) subtitleEl.textContent = '選択した Loome 内の写真をルールに従って一括で連番リネームします';
+    if (subtitleEl) {
+      subtitleEl.textContent = storageState.renameFolderPath
+        ? `対象フォルダ: ${storageState.renameFolderPath} の写真をルールに従って一括で連番リネームします`
+        : '選択した Loome 内の写真をルールに従って一括で連番リネームします';
+    }
     if (singleSection) singleSection.style.display = 'none';
     if (batchSection) batchSection.style.display = 'block';
     if (submitBtn) submitBtn.textContent = `一括リネーム実行 (${targetIds.length}枚)`;
@@ -1263,13 +1310,18 @@ async function submitSinglePhotoRename(photoId, newFullName) {
   }
 
   try {
+    const reqBody = {
+      photo_id: photoId,
+      new_name: trimmed,
+    };
+    if (storageState.renameLinkId) reqBody.link_id = storageState.renameLinkId;
+    if (storageState.renameFolderPath) reqBody.folder_path = storageState.renameFolderPath;
+    if (storageState.renameVolumeSerial) reqBody.volume_serial = storageState.renameVolumeSerial;
+
     const res = await fetch('/api/storage/rename-photo', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        photo_id: photoId,
-        new_name: trimmed,
-      }),
+      body: JSON.stringify(reqBody),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -1288,6 +1340,8 @@ async function submitSinglePhotoRename(photoId, newFullName) {
         photo.filename = data.new_name;
       }
       if (data.new_path) photo.file_path = data.new_path;
+      if (data.directory_path) photo.directory_path = data.directory_path;
+      if (data.link_id) photo.matched_link_id = data.link_id;
       // インスペクタが古いパスキャッシュを表示しないよう破棄
       delete photo.duplicates;
       delete photo._xmpDetailFetched;
@@ -1358,15 +1412,19 @@ async function submitBatchPhotoRename(photoIds, namingRule, customPrefix, startN
       ids.length,
       '',
       async () => {
+        const reqBody = {
+          photo_ids: ids,
+          naming_rule: namingRule || 'date_seq',
+          custom_prefix: customPrefix || '',
+          start_number: Number(startNumber) || 1,
+        };
+        if (storageState.renameFolderPath) reqBody.folder_path = storageState.renameFolderPath;
+        if (storageState.renameVolumeSerial) reqBody.volume_serial = storageState.renameVolumeSerial;
+
         const res = await fetch('/api/storage/batch-rename-photos', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            photo_ids: ids,
-            naming_rule: namingRule || 'date_seq',
-            custom_prefix: customPrefix || '',
-            start_number: Number(startNumber) || 1,
-          }),
+          body: JSON.stringify(reqBody),
         });
         const json = await res.json();
         if (!res.ok) {

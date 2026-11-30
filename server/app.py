@@ -25,6 +25,7 @@ from .database import (
     initialize_database,
     get_photos,
     get_photo_by_id,
+    get_photo_link_by_id,
     get_photo_brief,
     get_photos_brief_batch,
     update_rating,
@@ -122,6 +123,7 @@ from .storage_manager import (
     migrate_carry_to_storage,
     is_path_in_storage,
     is_photo_in_storage,
+    link_matches_folder_scope,
     resolve_storage_target_with_root,
     invalidate_loome_roots_cache,
     get_storage_task_status,
@@ -1110,11 +1112,61 @@ def api_get_photos(
 
 
 @app.get("/api/photo/{photo_id}")
-def api_get_photo_detail(photo_id: int):
+def api_get_photo_detail(
+    photo_id: int,
+    folder: Optional[str] = Query(default=None),
+    volume_serial: Optional[str] = Query(default=None),
+):
     """指定IDの写真詳細情報（タグ一覧・スタックメンバー・XMPサイドカー解析情報含む）を取得する"""
     photo = get_photo_by_id(photo_id)
     if not photo:
         raise HTTPException(status_code=404, detail="写真が見つかりません")
+
+    clean_folder = (folder or "").strip()
+    dups = photo.get("duplicates")
+    if clean_folder and isinstance(dups, list) and dups:
+        matched_idx = None
+        for idx, dup in enumerate(dups):
+            if link_matches_folder_scope(
+                dup.get("file_path"),
+                dup.get("directory_path"),
+                clean_folder,
+                link_vsn=dup.get("volume_serial"),
+                filter_vsn=volume_serial,
+            ):
+                matched_idx = idx
+                break
+
+        if matched_idx is not None:
+            matched_dup = dups[matched_idx]
+            reordered = [matched_dup] + [d for i, d in enumerate(dups) if i != matched_idx]
+            for i, d in enumerate(reordered):
+                d["is_active_context"] = (i == 0)
+            photo["duplicates"] = reordered
+
+            # フィルタ一致リンクの情報へトップレベル表示を合わせる
+            if matched_dup.get("file_path"):
+                photo["file_path"] = matched_dup["file_path"]
+            if matched_dup.get("directory_path"):
+                photo["directory_path"] = matched_dup["directory_path"]
+            if matched_dup.get("file_name"):
+                photo["file_name"] = matched_dup["file_name"]
+            photo["volume_serial"] = matched_dup.get("volume_serial")
+            if matched_dup.get("volume_label") is not None:
+                photo["volume_label"] = matched_dup.get("volume_label")
+            if matched_dup.get("volume_custom_name") is not None:
+                photo["volume_custom_name"] = matched_dup.get("volume_custom_name")
+            if matched_dup.get("volume_drive") is not None:
+                photo["volume_drive"] = matched_dup.get("volume_drive")
+            if matched_dup.get("link_id") is not None:
+                photo["matched_link_id"] = matched_dup["link_id"]
+        else:
+            for i, d in enumerate(dups):
+                d["is_active_context"] = (i == 0)
+    elif isinstance(dups, list) and dups:
+        for i, d in enumerate(dups):
+            d["is_active_context"] = (i == 0)
+
     # ポータブルパス・オフライン状態解決（VSN対応）
     vol_serial = photo.get("volume_serial")
     dir_path = photo.get("directory_path")
@@ -1134,7 +1186,16 @@ def api_get_photo_detail(photo_id: int):
     else:
         photo["paired_is_offline"] = False
 
-    photo["is_storage"] = is_photo_in_storage(photo)
+    if clean_folder:
+        # 案A: フォルダフィルタ中は現在のフォルダ配下リンク自身が Loome 内かのみで判定する
+        ctx_dir = photo.get("directory_path") or clean_folder
+        ctx_fp = photo.get("file_path") or ""
+        photo["is_storage"] = bool(
+            (ctx_dir and is_path_in_storage(ctx_dir, volume_serial=vol_serial))
+            or (ctx_fp and is_path_in_storage(ctx_fp, volume_serial=vol_serial))
+        )
+    else:
+        photo["is_storage"] = is_photo_in_storage(photo)
     if photo.get("is_unlinked"):
         photo["is_offline"] = False
         photo["is_storage"] = False
@@ -2225,7 +2286,7 @@ def api_open_raw(photo_id: int):
 
 
 @app.post("/api/photo/{photo_id}/open-folder")
-def api_open_photo_folder(photo_id: int):
+def api_open_photo_folder(photo_id: int, link_id: Optional[int] = None):
     """写真（元データ）が格納されているフォルダをOS標準のエクスプローラーで開き、該当写真を選択状態にする"""
     import subprocess
     import os as _os
@@ -2234,11 +2295,20 @@ def api_open_photo_folder(photo_id: int):
     if not photo:
         raise HTTPException(status_code=404, detail="写真が見つかりません")
 
-    file_path_str = photo.get("file_path")
+    if link_id is not None:
+        link_row = get_photo_link_by_id(photo_id, link_id)
+        if not link_row:
+            raise HTTPException(status_code=404, detail="指定された保存先リンクが見つかりません")
+        file_path_str = link_row.get("file_path")
+        target_serial = link_row.get("volume_serial") or None
+    else:
+        file_path_str = photo.get("file_path")
+        target_serial = photo.get("volume_serial")
+
     if not file_path_str:
         raise HTTPException(status_code=404, detail="ファイルパスが記録されていません")
 
-    target_path, is_online = resolve_portable_path(file_path_str, expected_serial=photo.get("volume_serial"))
+    target_path, is_online = resolve_portable_path(file_path_str, expected_serial=target_serial)
     if not is_online:
         raise HTTPException(status_code=404, detail="写真の保存先ドライブが未接続です（オフライン）")
 

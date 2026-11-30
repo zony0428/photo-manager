@@ -1469,6 +1469,100 @@ def test_audit_hardening_boundaries(tmp_path: Path):
         assert r_fl.status_code == 423
 
 
+def test_open_photo_folder_with_link_id_boundaries(tmp_path: Path):
+    """[重複リンク展開] link_id 指定で該当フォルダを開き、別写真link_id拒否・LAN遮断が機能すること"""
+    from PIL import Image
+    from server.database import get_connection, get_duplicates_for_photo, upsert_photo
+
+    dir_a = tmp_path / "folder_a"
+    dir_b = tmp_path / "folder_b"
+    dir_c = tmp_path / "folder_other"
+    for d in (dir_a, dir_b, dir_c):
+        d.mkdir(parents=True, exist_ok=True)
+
+    img_a = dir_a / "DUP_TEST.JPG"
+    img_b = dir_b / "DUP_TEST.JPG"
+    img_c = dir_c / "OTHER_TEST.JPG"
+    Image.new("RGB", (64, 48), (120, 60, 30)).save(img_a, format="JPEG")
+    img_b.write_bytes(img_a.read_bytes())
+    Image.new("RGB", (64, 48), (10, 90, 200)).save(img_c, format="JPEG")
+
+    with get_connection() as conn:
+        conn.execute("DELETE FROM photo_links")
+        conn.execute("DELETE FROM photos")
+        conn.commit()
+
+    pid = upsert_photo({
+        "file_path": str(img_a),
+        "file_name": img_a.name,
+        "directory_path": str(dir_a),
+        "file_size": img_a.stat().st_size,
+        "date_taken": "2026:11:29 12:00:00",
+        "subsec_time": "123",
+    })
+    pid_dup = upsert_photo({
+        "file_path": str(img_b),
+        "file_name": img_b.name,
+        "directory_path": str(dir_b),
+        "file_size": img_b.stat().st_size,
+        "date_taken": "2026:11:29 12:00:00",
+        "subsec_time": "123",
+    })
+    assert pid == pid_dup
+
+    other_pid = upsert_photo({
+        "file_path": str(img_c),
+        "file_name": img_c.name,
+        "directory_path": str(dir_c),
+        "file_size": img_c.stat().st_size,
+        "date_taken": "2026:11:29 12:05:00",
+        "subsec_time": "456",
+    })
+
+    dups = get_duplicates_for_photo(pid)
+    assert len(dups) == 2
+    assert dups[0]["is_primary"] == 1
+    assert dups[1]["is_primary"] == 0
+    link_a_id = dups[0]["link_id"]
+    link_b_id = dups[1]["link_id"]
+    assert link_a_id != link_b_id
+
+    with get_connection() as conn:
+        other_link_row = conn.execute(
+            "SELECT id FROM photo_links WHERE photo_id = ?",
+            (other_pid,),
+        ).fetchone()
+    assert other_link_row is not None
+    other_link_id = int(other_link_row["id"])
+
+    with patch("subprocess.Popen") as mock_popen:
+        # 1. link_id 未指定時は代表リンク (folder_a) が開かれること
+        r_default = LOCAL.post(f"/api/photo/{pid}/open-folder")
+        assert r_default.status_code == 200
+        assert mock_popen.call_args[0][0] == f'explorer.exe /select,"{img_a}"'
+
+        # 2. 2件目の link_id 指定時は folder_b 側のパスが開かれること
+        r_second = LOCAL.post(f"/api/photo/{pid}/open-folder?link_id={link_b_id}")
+        assert r_second.status_code == 200
+        assert mock_popen.call_args[0][0] == f'explorer.exe /select,"{img_b}"'
+
+        # 3. 1件目の link_id 明示指定時は folder_a が開かれること
+        r_first = LOCAL.post(f"/api/photo/{pid}/open-folder?link_id={link_a_id}")
+        assert r_first.status_code == 200
+        assert mock_popen.call_args[0][0] == f'explorer.exe /select,"{img_a}"'
+
+        # 4. 別写真の link_id や存在しない link_id は 404 で拒否されること
+        r_cross = LOCAL.post(f"/api/photo/{pid}/open-folder?link_id={other_link_id}")
+        assert r_cross.status_code == 404
+        r_missing = LOCAL.post(f"/api/photo/{pid}/open-folder?link_id=9999999")
+        assert r_missing.status_code == 404
+
+    # 5. LAN (非ループバック) からの呼び出しは 403 拒否されること
+    lan_cli = _lan_client(with_cookie=True)
+    r_lan = lan_cli.post(f"/api/photo/{pid}/open-folder?link_id={link_b_id}")
+    assert r_lan.status_code == 403
+
+
 class TestSecurityRegression(unittest.TestCase):
     """unittest discover からも上記のセキュリティ回帰テストを実行するためのラッパー"""
 
@@ -1545,6 +1639,10 @@ class TestSecurityRegression(unittest.TestCase):
     def test_audit_hardening_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             test_audit_hardening_boundaries(Path(tmp_dir))
+
+    def test_open_photo_folder_with_link_id_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            test_open_photo_folder_with_link_id_boundaries(Path(tmp_dir))
 
 
 if __name__ == "__main__":

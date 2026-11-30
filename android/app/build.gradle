@@ -11,8 +11,8 @@ android {
         applicationId 'com.tetheract.pm'
         minSdk 26
         targetSdk 34
-        versionCode 30206020
-        versionName '2.6.2'
+        versionCode 30206030
+        versionName '2.6.3'
     }
 
     signingConfigs {

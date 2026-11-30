@@ -1764,7 +1764,7 @@ def get_photos(
                         SELECT pl.photo_id, pl.file_path, pl.directory_path, pl.file_name,
                                pl.volume_serial, pl.file_mtime, pl.paired_raw_path,
                                v.volume_label, COALESCE(v.custom_name, '') AS volume_custom_name,
-                               v.drive_letter AS volume_drive
+                               v.drive_letter AS volume_drive, pl.id
                         FROM photo_links pl
                         LEFT JOIN volumes v ON pl.volume_serial COLLATE BINARY = v.volume_serial
                         WHERE pl.photo_id IN ({id_ph}) AND ({pl_where_str})
@@ -1782,7 +1782,7 @@ def get_photos(
                     SELECT pl.photo_id, pl.file_path, pl.directory_path, pl.file_name,
                            pl.volume_serial, pl.file_mtime, pl.paired_raw_path,
                            v.volume_label, COALESCE(v.custom_name, '') AS volume_custom_name,
-                           v.drive_letter AS volume_drive
+                           v.drive_letter AS volume_drive, pl.id
                     FROM photo_links pl
                     LEFT JOIN volumes v ON pl.volume_serial COLLATE BINARY = v.volume_serial
                     WHERE {pl_where_str}
@@ -1808,6 +1808,7 @@ def get_photos(
                     p["volume_label"] = lk[7]
                     p["volume_custom_name"] = lk[8]
                     p["volume_drive"] = lk[9]
+                    p["matched_link_id"] = lk[10]
         elif photos and not has_link_filter and not unlinked_only:
             # 全体表示・タグ検索等で複数メディアにリンクを持つ写真は、主リンクがオフラインならオンラインの副リンクを優先採用する
             multi_link_photos = [

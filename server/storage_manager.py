@@ -48,6 +48,7 @@ from .scanner import (
     ensure_thumbnail,
     extract_metadata,
     resolve_portable_path,
+    strip_vsn_prefix,
 )
 from .sidecar import (
     copy_sidecars_for_file,
@@ -341,30 +342,193 @@ def is_path_in_storage(path_str: Optional[str], volume_serial: Optional[str] = N
     return False
 
 
-def _resolve_storage_photo_entry(photo: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def link_matches_folder_scope(
+    file_path: Optional[str],
+    directory_path: Optional[str],
+    folder_scope: Optional[str],
+    link_vsn: Optional[str] = None,
+    filter_vsn: Optional[str] = None,
+) -> bool:
+    """所在リンクのフォルダパスが指定されたフィルタフォルダ配下に一致するか判定する"""
+    raw_scope = (folder_scope or "").strip()
+    if not raw_scope:
+        return False
+
+    clean_vsn_filter = (filter_vsn or "").strip().upper()
+    clean_vsn_link = (link_vsn or "").strip().upper()
+    if clean_vsn_filter and clean_vsn_link and clean_vsn_filter != clean_vsn_link:
+        return False
+
+    raw_dir = (directory_path or "").strip()
+    if not raw_dir and file_path:
+        raw_dir = str(Path(strip_vsn_prefix(file_path)).parent)
+    if not raw_dir:
+        return False
+
+    dir_norm = normalize_folder_path(strip_vsn_prefix(raw_dir)).rstrip("\\/").lower()
+    scope_norm = normalize_folder_path(strip_vsn_prefix(raw_scope)).rstrip("\\/").lower()
+    if dir_norm == scope_norm or dir_norm.startswith(scope_norm + "\\"):
+        return True
+
+    if (
+        clean_vsn_filter
+        and clean_vsn_filter == clean_vsn_link
+        and len(dir_norm) >= 2
+        and len(scope_norm) >= 2
+        and dir_norm[1] == ":"
+        and scope_norm[1] == ":"
+    ):
+        dir_rel = dir_norm[2:]
+        scope_rel = scope_norm[2:]
+        if dir_rel == scope_rel or dir_rel.startswith(scope_rel + "\\"):
+            return True
+
+    return False
+
+
+def _resolve_storage_photo_entry(
+    photo: Optional[Dict[str, Any]],
+    link_id: Optional[int] = None,
+    folder_path: Optional[str] = None,
+    volume_serial: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """
-    写真辞書データが Loome 配下にあるかを判定し、マルチリンク（外部フォルダ＋Loome）の場合でも
-    Loome 側のリンクパス情報（file_path, directory_path, file_name, volume_serial, paired_raw_path）を解決して返す。
-    Loome 配下にリンクを持たない場合は None を返す。
+    写真辞書データが Loome 配下にあるかを判定し、対象の所在リンク情報を解決して返す。
+    - link_id 指定時: そのリンクのみを検証対象とする（外部リンクなら他Loomeリンクへフォールバックせず None）
+    - folder_path 指定時: フィルタ中フォルダ配下のリンクのみを対象とする（外部フォルダ時は None）
+    - 両方未指定時: 代表リンク（Loome外なら Loome 内先頭リンク）を対象とする
     """
     if not photo:
         return None
+
+    pid = photo.get("id")
+    raw_primary_fp_norm = normalize_folder_path(strip_vsn_prefix(photo.get("file_path") or "")).lower()
+
+    def _build_resolved_from_link(lk_row: Any) -> Optional[Dict[str, Any]]:
+        lk_vsn = lk_row["volume_serial"]
+        lk_dir = lk_row["directory_path"]
+        lk_fp = lk_row["file_path"]
+        if not (
+            (lk_dir and is_path_in_storage(lk_dir, volume_serial=lk_vsn))
+            or (lk_fp and is_path_in_storage(lk_fp, volume_serial=lk_vsn))
+        ):
+            return None
+        resolved = dict(photo)
+        resolved["file_path"] = lk_fp
+        resolved["directory_path"] = lk_dir
+        resolved["file_name"] = lk_row["file_name"] or (Path(lk_fp).name if lk_fp else resolved.get("file_name"))
+        resolved["volume_serial"] = lk_vsn
+        resolved["paired_raw_path"] = lk_row["paired_raw_path"]
+        resolved["_resolved_link_id"] = int(lk_row["id"])
+        lk_fp_norm = normalize_folder_path(strip_vsn_prefix(lk_fp or "")).lower()
+        resolved["_resolved_is_primary"] = bool(lk_row["is_primary"]) or (
+            bool(raw_primary_fp_norm) and lk_fp_norm == raw_primary_fp_norm
+        )
+        return resolved
+
+    # 1. link_id 明示指定時は厳格にそのリンクだけを対象とする（案A: Loome外リンクは拒否）
+    if link_id is not None:
+        if not pid:
+            return None
+        with get_connection() as conn:
+            lk = conn.execute(
+                """
+                SELECT id, file_path, directory_path, file_name, volume_serial, paired_raw_path, is_primary
+                FROM photo_links
+                WHERE id = ? AND photo_id = ?
+                """,
+                (int(link_id), int(pid)),
+            ).fetchone()
+        return _build_resolved_from_link(lk) if lk else None
+
+    # 2. folder_path 指定時はそのフォルダ配下のリンクだけを対象とする（案A: 外部フォルダなら None）
+    clean_folder = (folder_path or "").strip()
+    if clean_folder:
+        if pid:
+            with get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, file_path, directory_path, file_name, volume_serial, paired_raw_path, is_primary
+                    FROM photo_links
+                    WHERE photo_id = ?
+                    ORDER BY is_primary DESC, id ASC
+                    """,
+                    (int(pid),),
+                ).fetchall()
+            matched_links = [
+                lk for lk in rows
+                if link_matches_folder_scope(
+                    lk["file_path"],
+                    lk["directory_path"],
+                    clean_folder,
+                    link_vsn=lk["volume_serial"],
+                    filter_vsn=volume_serial,
+                )
+            ]
+            if matched_links:
+                for lk in matched_links:
+                    res = _build_resolved_from_link(lk)
+                    if res is not None:
+                        return res
+                return None
+
+        # photo_links 未登録のレガシー行向けフォールバック
+        if link_matches_folder_scope(
+            photo.get("file_path"),
+            photo.get("directory_path"),
+            clean_folder,
+            link_vsn=photo.get("volume_serial"),
+            filter_vsn=volume_serial,
+        ):
+            vsn = photo.get("volume_serial")
+            dir_path = photo.get("directory_path")
+            file_path = photo.get("file_path")
+            if (dir_path and is_path_in_storage(dir_path, volume_serial=vsn)) or (
+                file_path and is_path_in_storage(file_path, volume_serial=vsn)
+            ):
+                resolved = dict(photo)
+                resolved["_resolved_link_id"] = None
+                resolved["_resolved_is_primary"] = True
+                return resolved
+        return None
+
+    # 3. フィルタ未指定時: 代表リンクが Loome 内なら代表を優先（対応する link_id も特定）
     vsn = photo.get("volume_serial")
     dir_path = photo.get("directory_path")
     file_path = photo.get("file_path")
-    if (dir_path and is_path_in_storage(dir_path, volume_serial=vsn)) or (
+    primary_in_storage = (dir_path and is_path_in_storage(dir_path, volume_serial=vsn)) or (
         file_path and is_path_in_storage(file_path, volume_serial=vsn)
-    ):
-        return photo
+    )
+    if primary_in_storage:
+        resolved = dict(photo)
+        resolved["_resolved_link_id"] = None
+        resolved["_resolved_is_primary"] = True
+        if pid and file_path:
+            try:
+                with get_connection() as conn:
+                    lk = conn.execute(
+                        """
+                        SELECT id
+                        FROM photo_links
+                        WHERE photo_id = ? AND file_path = ? COLLATE NOCASE
+                        ORDER BY is_primary DESC, id ASC
+                        LIMIT 1
+                        """,
+                        (int(pid), strip_vsn_prefix(file_path)),
+                    ).fetchone()
+                    if lk:
+                        resolved["_resolved_link_id"] = int(lk["id"])
+            except Exception as e:
+                logger.debug(f"代表 link_id 取得スキップ (photo_id={pid}): {e}")
+        return resolved
 
-    # DB の photo_links テーブルから Loome 配下リンク（paired_raw_path 含む）を優先検索
-    pid = photo.get("id")
+    # 代表リンクが Loome 外の場合は photo_links から Loome 配下リンクを検索
     if pid:
         try:
             with get_connection() as conn:
                 rows = conn.execute(
                     """
-                    SELECT file_path, directory_path, file_name, volume_serial, paired_raw_path
+                    SELECT id, file_path, directory_path, file_name, volume_serial, paired_raw_path, is_primary
                     FROM photo_links
                     WHERE photo_id = ?
                     ORDER BY is_primary DESC, id ASC
@@ -372,19 +536,9 @@ def _resolve_storage_photo_entry(photo: Optional[Dict[str, Any]]) -> Optional[Di
                     (int(pid),),
                 ).fetchall()
             for lk in rows:
-                lk_vsn = lk["volume_serial"]
-                lk_dir = lk["directory_path"]
-                lk_fp = lk["file_path"]
-                if (lk_dir and is_path_in_storage(lk_dir, volume_serial=lk_vsn)) or (
-                    lk_fp and is_path_in_storage(lk_fp, volume_serial=lk_vsn)
-                ):
-                    resolved = dict(photo)
-                    resolved["file_path"] = lk_fp
-                    resolved["directory_path"] = lk_dir
-                    resolved["file_name"] = lk["file_name"] or (Path(lk_fp).name if lk_fp else resolved.get("file_name"))
-                    resolved["volume_serial"] = lk_vsn
-                    resolved["paired_raw_path"] = lk["paired_raw_path"]
-                    return resolved
+                res = _build_resolved_from_link(lk)
+                if res is not None:
+                    return res
         except Exception as e:
             logger.debug(f"Loome リンク解決スキップ (photo_id={pid}): {e}")
 
@@ -403,6 +557,8 @@ def _resolve_storage_photo_entry(photo: Optional[Dict[str, Any]]) -> Optional[Di
             resolved["volume_serial"] = dup_vsn
             if dup.get("paired_raw_path") is not None:
                 resolved["paired_raw_path"] = dup.get("paired_raw_path")
+            resolved["_resolved_link_id"] = dup.get("link_id")
+            resolved["_resolved_is_primary"] = bool(dup.get("is_primary"))
             return resolved
 
     return None
@@ -827,14 +983,23 @@ def _sync_photo_link_on_storage_change(
     new_fn: str,
     new_pair_fp: Optional[str],
     volume_serial: Optional[str] = None,
+    link_id: Optional[int] = None,
 ) -> None:
     """Loome 内のファイル移動・リネーム・フォルダリネーム時に photo_links レコードも同期更新する"""
     try:
-        cursor.execute(
-            "SELECT id, volume_serial FROM photo_links WHERE photo_id = ? AND file_path = ? COLLATE NOCASE",
-            (photo_id, old_fp),
-        )
-        lk = cursor.fetchone()
+        lk = None
+        if link_id is not None:
+            cursor.execute(
+                "SELECT id, volume_serial FROM photo_links WHERE id = ? AND photo_id = ?",
+                (int(link_id), int(photo_id)),
+            )
+            lk = cursor.fetchone()
+        if not lk:
+            cursor.execute(
+                "SELECT id, volume_serial FROM photo_links WHERE photo_id = ? AND file_path = ? COLLATE NOCASE",
+                (photo_id, strip_vsn_prefix(old_fp)),
+            )
+            lk = cursor.fetchone()
         if not lk:
             cursor.execute(
                 "SELECT id, volume_serial FROM photo_links WHERE photo_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1",
@@ -1812,7 +1977,13 @@ def move_photos_in_storage(photo_ids: List[int], destination: Optional[str] = ""
     }
 
 
-def rename_photo_in_storage(photo_id: int, new_name: str) -> Dict[str, Any]:
+def rename_photo_in_storage(
+    photo_id: int,
+    new_name: str,
+    link_id: Optional[int] = None,
+    folder_path: Optional[str] = None,
+    volume_serial: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Loome 内の単一写真のファイル名を変更する（元の拡張子は維持し、同フォルダのペアRAWも連動リネーム）。
     """
@@ -1820,9 +1991,19 @@ def rename_photo_in_storage(photo_id: int, new_name: str) -> Dict[str, Any]:
     if not raw_photo:
         raise ValueError("写真が見つかりません")
 
-    photo = _resolve_storage_photo_entry(raw_photo)
+    photo = _resolve_storage_photo_entry(
+        raw_photo,
+        link_id=link_id,
+        folder_path=folder_path,
+        volume_serial=volume_serial,
+    )
     if not photo:
+        if folder_path or link_id is not None:
+            raise ValueError("指定されたフォルダ内の写真は Loome 管理対象外のためファイル名を変更できません")
         raise ValueError("Loome 内の写真のみファイル名を変更できます")
+
+    resolved_link_id: Optional[int] = photo.get("_resolved_link_id")
+    is_primary_target = bool(photo.get("_resolved_is_primary", True))
 
     src_path, is_online = resolve_portable_path(photo["file_path"], expected_serial=photo.get("volume_serial"))
     if not is_online or not src_path.exists():
@@ -1851,9 +2032,12 @@ def rename_photo_in_storage(photo_id: int, new_name: str) -> Dict[str, Any]:
         return {
             "status": "ok",
             "photo_id": photo_id,
+            "link_id": resolved_link_id,
             "old_name": old_name,
             "new_name": new_path.name,
             "new_path": new_norm,
+            "directory_path": dir_norm,
+            "is_primary": is_primary_target,
         }
 
     is_case_only = (str(new_path).lower() == str(src_path).lower())
@@ -1902,21 +2086,36 @@ def rename_photo_in_storage(photo_id: int, new_name: str) -> Dict[str, Any]:
 
     with get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute(
-            """
-            UPDATE photos
-            SET file_name = ?, file_path = ?, paired_raw_path = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (new_path.name, new_norm, new_pair_norm, photo_id),
-        )
+        if is_primary_target:
+            cursor.execute(
+                """
+                UPDATE photos
+                SET file_name = ?, file_path = ?, paired_raw_path = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (new_path.name, new_norm, new_pair_norm, photo_id),
+            )
+            new_hash = compute_thumbnail_hash(new_norm)
+            cursor.execute(
+                "UPDATE OR IGNORE thumbnails SET file_hash = ? WHERE photo_id = ?",
+                (new_hash, photo_id),
+            )
+        else:
+            cursor.execute(
+                "UPDATE photos SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (photo_id,),
+            )
+
         _sync_photo_link_on_storage_change(
-            cursor, photo_id, photo["file_path"], new_norm, dir_norm, new_path.name, new_pair_norm, volume_serial=photo.get("volume_serial")
-        )
-        new_hash = compute_thumbnail_hash(new_norm)
-        cursor.execute(
-            "UPDATE OR IGNORE thumbnails SET file_hash = ? WHERE photo_id = ?",
-            (new_hash, photo_id),
+            cursor,
+            photo_id,
+            photo["file_path"],
+            new_norm,
+            dir_norm,
+            new_path.name,
+            new_pair_norm,
+            volume_serial=photo.get("volume_serial"),
+            link_id=resolved_link_id,
         )
 
         if pair_src and pair_new and new_pair_norm:
@@ -1943,9 +2142,12 @@ def rename_photo_in_storage(photo_id: int, new_name: str) -> Dict[str, Any]:
     return {
         "status": "ok",
         "photo_id": photo_id,
+        "link_id": resolved_link_id,
         "old_name": old_name,
         "new_name": new_path.name,
         "new_path": new_norm,
+        "directory_path": dir_norm,
+        "is_primary": is_primary_target,
     }
 
 
@@ -1970,6 +2172,8 @@ def batch_rename_photos_in_storage(
     naming_rule: str = "date_seq",
     custom_prefix: str = "Photo",
     start_number: int = 1,
+    folder_path: Optional[str] = None,
+    volume_serial: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Loome 内の複数写真を撮影日時昇順（date_taken ASC, id ASC）で一括連番リネームする。
@@ -1994,7 +2198,7 @@ def batch_rename_photos_in_storage(
 
     for pid in unique_ids:
         raw_p = get_photo_by_id(pid)
-        p = _resolve_storage_photo_entry(raw_p)
+        p = _resolve_storage_photo_entry(raw_p, folder_path=folder_path, volume_serial=volume_serial)
         if not p:
             skipped += 1
             continue
@@ -2119,6 +2323,8 @@ def batch_rename_photos_in_storage(
             })
             db_updates.append({
                 "photo_id": photo["id"],
+                "link_id": photo.get("_resolved_link_id"),
+                "is_primary": bool(photo.get("_resolved_is_primary", True)),
                 "old_path": photo["file_path"],
                 "new_name": final_path.name,
                 "new_path": new_fp_norm,
@@ -2129,14 +2335,21 @@ def batch_rename_photos_in_storage(
                 "new_pair_name": final_pair_path.name if final_pair_path else None,
             })
 
-        # DBの一括更新（UNIQUE(file_path) 衝突防止のため2フェーズ更新）
+        # DBの一括更新（UNIQUE(file_path) / UNIQUE(volume_serial, rel_path) 衝突防止のため2フェーズ更新）
         with get_connection() as conn:
             cursor = conn.cursor()
             for idx, upd in enumerate(db_updates):
-                cursor.execute(
-                    "UPDATE photos SET file_path = ? WHERE id = ?",
-                    (f".__pm_db_batch_{batch_token}_{idx}_{upd['photo_id']}", upd["photo_id"]),
-                )
+                if upd["is_primary"]:
+                    cursor.execute(
+                        "UPDATE photos SET file_path = ? WHERE id = ?",
+                        (f".__pm_db_batch_{batch_token}_{idx}_{upd['photo_id']}", upd["photo_id"]),
+                    )
+                if upd.get("link_id") is not None:
+                    tmp_lk_path = f".__pm_lk_batch_{batch_token}_{idx}_{upd['link_id']}"
+                    cursor.execute(
+                        "UPDATE photo_links SET rel_path = ?, file_path = ? WHERE id = ? AND photo_id = ?",
+                        (tmp_lk_path, tmp_lk_path, upd["link_id"], upd["photo_id"]),
+                    )
                 if upd["old_pair_path"]:
                     cursor.execute(
                         "UPDATE photos SET file_path = ? WHERE file_path = ? COLLATE NOCASE",
@@ -2144,14 +2357,25 @@ def batch_rename_photos_in_storage(
                     )
 
             for idx, upd in enumerate(db_updates):
-                cursor.execute(
-                    """
-                    UPDATE photos
-                    SET file_name = ?, file_path = ?, paired_raw_path = ?, updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ?
-                    """,
-                    (upd["new_name"], upd["new_path"], upd["new_pair_path"], upd["photo_id"]),
-                )
+                if upd["is_primary"]:
+                    cursor.execute(
+                        """
+                        UPDATE photos
+                        SET file_name = ?, file_path = ?, paired_raw_path = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ?
+                        """,
+                        (upd["new_name"], upd["new_path"], upd["new_pair_path"], upd["photo_id"]),
+                    )
+                    new_hash = compute_thumbnail_hash(upd["new_path"])
+                    cursor.execute(
+                        "UPDATE OR IGNORE thumbnails SET file_hash = ? WHERE photo_id = ?",
+                        (new_hash, upd["photo_id"]),
+                    )
+                else:
+                    cursor.execute(
+                        "UPDATE photos SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (upd["photo_id"],),
+                    )
                 _sync_photo_link_on_storage_change(
                     cursor,
                     upd["photo_id"],
@@ -2161,11 +2385,7 @@ def batch_rename_photos_in_storage(
                     upd["new_name"],
                     upd["new_pair_path"],
                     volume_serial=upd["volume_serial"],
-                )
-                new_hash = compute_thumbnail_hash(upd["new_path"])
-                cursor.execute(
-                    "UPDATE OR IGNORE thumbnails SET file_hash = ? WHERE photo_id = ?",
-                    (new_hash, upd["photo_id"]),
+                    link_id=upd.get("link_id"),
                 )
                 if upd["old_pair_path"] and upd["new_pair_path"] and upd["new_pair_name"]:
                     cursor.execute(

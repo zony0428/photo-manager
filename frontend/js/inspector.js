@@ -310,9 +310,13 @@ function switchInspectorTab(tabName, options = {}) {
 /**
  * 写真が格納されているフォルダをOS標準のエクスプローラーで開く
  */
-async function openPhotoFolder(photoId) {
+async function openPhotoFolder(photoId, linkId = null) {
   try {
-    const res = await fetch(`/api/photo/${photoId}/open-folder`, { method: 'POST' });
+    const hasLinkId = linkId !== null && linkId !== undefined && String(linkId).trim() !== '';
+    const url = hasLinkId
+      ? `/api/photo/${photoId}/open-folder?link_id=${encodeURIComponent(linkId)}`
+      : `/api/photo/${photoId}/open-folder`;
+    const res = await fetch(url, { method: 'POST' });
     if (res.ok) {
       if (typeof window.markExternalPhotoOpened === 'function') {
         window.markExternalPhotoOpened(photoId);
@@ -387,6 +391,19 @@ function renderExposureTags(container, photo) {
  */
 let _inspectorDetailFetchTimer = null;
 
+function _buildPhotoDetailUrl(photoId) {
+  const baseUrl = `/api/photo/${photoId}`;
+  if (typeof state !== 'undefined' && state.currentFilter && state.currentFilter.type === 'folder' && state.currentFilter.value) {
+    const params = new URLSearchParams();
+    params.set('folder', state.currentFilter.value);
+    if (state.currentFilter.volumeSerial) {
+      params.set('volume_serial', state.currentFilter.volumeSerial);
+    }
+    return `${baseUrl}?${params.toString()}`;
+  }
+  return baseUrl;
+}
+
 function showSingleInspector(photo) {
   // 複数枚選択中に遅延詳細取得コールバック等が走っても、一括編集ビューを上書きしないよう保護
   if (state.selectedPhotoIds && state.selectedPhotoIds.size > 1) {
@@ -413,7 +430,7 @@ function showSingleInspector(photo) {
       _inspectorDetailFetchTimer = null;
       if (state.activeInspectorPhotoId !== currentId || (state.selectedPhotoIds && state.selectedPhotoIds.size > 1)) return;
       photo._xmpDetailFetched = true;
-      fetch(`/api/photo/${currentId}`)
+      fetch(_buildPhotoDetailUrl(currentId))
         .then(res => res.ok ? res.json() : null)
         .then(detail => {
           if (detail && state.activeInspectorPhotoId === currentId && (!state.selectedPhotoIds || state.selectedPhotoIds.size <= 1)) {
@@ -689,7 +706,10 @@ function showSingleInspector(photo) {
     elements.inspectorOpenFolderBtn.style.display = photo.is_unlinked ? 'none' : 'inline-flex';
     elements.inspectorOpenFolderBtn.onclick = (e) => {
       e.stopPropagation(); // 大画面ビューワが開かないようにする
-      openPhotoFolder(photo.id);
+      const activeLid = photo.matched_link_id
+        || (Array.isArray(photo.duplicates) && photo.duplicates[0]?.link_id)
+        || null;
+      openPhotoFolder(photo.id, activeLid);
     };
   }
   if (elements.inspectorOpenFileBtn) {
@@ -954,7 +974,10 @@ function showSingleInspector(photo) {
           if (elements.inspectorOpenFolderBtn) {
             elements.inspectorOpenFolderBtn.onclick = (e) => {
               e.stopPropagation();
-              openPhotoFolder(sp.id);
+              const spActiveLid = sp.matched_link_id
+                || (Array.isArray(sp.duplicates) && sp.duplicates[0]?.link_id)
+                || null;
+              openPhotoFolder(sp.id, spActiveLid);
             };
           }
           if (elements.inspectorOpenFileBtn) {
@@ -997,7 +1020,7 @@ function showSingleInspector(photo) {
           if (sp.id !== photo.id) {
             try {
               let detailPhoto = null;
-              const res = await fetch(`/api/photo/${sp.id}`);
+              const res = await fetch(_buildPhotoDetailUrl(sp.id));
               if (res.ok) {
                 detailPhoto = await res.json();
               } else {
@@ -1299,16 +1322,22 @@ function _renderSingleInspectorExifTab(photo) {
     }
     elements.inspectorPath.innerHTML = `
       <div class="multi-meta-list">
-        ${dups.map((dup) => {
-          const isCurrent = (dup.id === photo.id);
+        ${dups.map((dup, idx) => {
+          const isCurrent = dup.is_active_context !== undefined
+            ? Boolean(dup.is_active_context)
+            : (dup.is_primary !== undefined ? Boolean(dup.is_primary) : (idx === 0));
           const dir = dup.is_unlinked ? '実体パス未登録（リンク消失）' : getParentDirPath(dup.file_path);
           const fullPath = dup.file_path || '';
+          const offlineSuffix = (!dup.is_unlinked && dup.is_offline) ? ' (未接続)' : '';
+          const linkTitle = dup.is_offline
+            ? `${fullPath} (未接続)`
+            : `${fullPath}\nクリックでフォルダを開く`;
           return `
-            <div class="multi-meta-item${isCurrent ? ' active' : ''}" data-photo-id="${dup.id}">
+            <div class="multi-meta-item${isCurrent ? ' active' : ''}" data-photo-id="${dup.id}" data-link-id="${dup.link_id || ''}">
               ${dup.is_unlinked ? `
                 <span class="multi-meta-text" style="color:var(--warning, #e67e22);">実体パス未登録</span>
               ` : `
-                <a href="javascript:void(0)" class="multi-meta-link" data-photo-id="${dup.id}" title="${escapeHtml(fullPath)}&#10;クリックでフォルダを開く">${escapeHtml(dir)}</a>
+                <a href="javascript:void(0)" class="multi-meta-link" data-photo-id="${dup.id}" data-link-id="${dup.link_id || ''}" title="${escapeHtml(linkTitle)}">${escapeHtml(dir)}${escapeHtml(offlineSuffix)}</a>
               `}
             </div>
           `;
@@ -1370,8 +1399,10 @@ function _renderSingleInspectorExifTab(photo) {
       elements.inspectorVolumeRow.style.display = '';
       elements.inspectorVolume.innerHTML = `
         <div class="multi-meta-list">
-          ${dups.map((dup) => {
-            const isCurrent = (dup.id === photo.id);
+          ${dups.map((dup, idx) => {
+            const isCurrent = dup.is_active_context !== undefined
+              ? Boolean(dup.is_active_context)
+              : (dup.is_primary !== undefined ? Boolean(dup.is_primary) : (idx === 0));
             const label = (formatInspectorVolumeInfo(dup) || {}).fullText || (dup.volume_label || 'ラベルなし');
             const dupVol = formatInspectorVolumeInfo(dup);
             const dupSerial = (dup.volume_serial || '').trim();
@@ -2956,7 +2987,9 @@ function initInspectorEvents() {
         e.preventDefault();
         e.stopPropagation();
         const pid = parseInt(link.dataset.photoId, 10);
-        if (pid) openPhotoFolder(pid);
+        const lidRaw = link.dataset.linkId;
+        const lid = lidRaw ? parseInt(lidRaw, 10) : null;
+        if (pid) openPhotoFolder(pid, Number.isFinite(lid) ? lid : null);
         return;
       }
 
@@ -2964,7 +2997,7 @@ function initInspectorEvents() {
       if (item && !item.classList.contains('active')) {
         const pid = parseInt(item.dataset.photoId, 10);
         if (pid) {
-          fetch(`/api/photo/${pid}`)
+          fetch(_buildPhotoDetailUrl(pid))
             .then(res => {
               if (!res.ok) throw new Error(`HTTP error ${res.status}`);
               return res.json();
@@ -3022,7 +3055,7 @@ function initInspectorEvents() {
       if (item && !item.classList.contains('active')) {
         const pid = parseInt(item.dataset.photoId, 10);
         if (pid) {
-          fetch(`/api/photo/${pid}`)
+          fetch(_buildPhotoDetailUrl(pid))
             .then(res => {
               if (!res.ok) throw new Error(`HTTP error ${res.status}`);
               return res.json();
